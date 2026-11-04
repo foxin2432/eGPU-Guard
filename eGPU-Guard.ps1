@@ -33,7 +33,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Disable', 'Enable', 'Resume', 'Restart', 'Status', 'Pause', 'Unpause', 'Off', 'On')]
+    [ValidateSet('Disable', 'Enable', 'Resume', 'Restart', 'Status', 'Check', 'Pause', 'Unpause', 'Off', 'On')]
     [string]$Action = 'Status',
 
     [string]$LogFile = "$env:ProgramData\eGPU-Guard\eGPU-Guard.log",
@@ -528,25 +528,28 @@ function Exit-ActionLock {
     Remove-Item -LiteralPath $ActionLockPath -Force -ErrorAction SilentlyContinue
 }
 
-function Invoke-Disable {
-    # -StayDown is passed by the nightly task and by nothing else, so it is the precise marker
-    # for "this is the scheduled run". That is what lets -Action Pause skip the SCHEDULE without
-    # blocking a manual -Action Disable, which is an explicit request and must always be honoured.
-    if ($StayDown -and (Test-Pause)) {
-        Write-Log 'paused for today (-Action Pause) - skipping the scheduled disconnect'
-        return 0
-    }
-
+function Get-DisableDecision {
+    # The one answer to "would the nightly disconnect actually do something right now?".
+    #
+    # Both the action itself and the reminder (through -Action Check) ask THIS, because a
+    # reminder that asks a different question than the action is exactly how
+    # "23:58 will stop the 4070 SUPER" got shown on a night with no dock attached (2026-11-03).
+    # The device NODE stays in the registry long after the card is gone - the log said
+    # present=True status=Disconnected - so "a node exists" is not "there is a GPU to stop".
+    #
+    # Codes: 0 = would disable, 2 = no node at all, 3 = nothing to do (disabled, or not started).
     $gpu = Get-EGpuInstanceId | Select-Object -First 1
     # No device is the normal situation when the dock is switched off, not a fault. Logging it
     # as ERROR put a red line in the log on every such night, which is exactly how a log stops
     # being read. Exit code 2 still marks "not found" for callers.
-    if (-not $gpu) { Write-Log "no eGPU attached (no $MatchDescription in the device tree) - nothing to disable"; return 2 }
+    if (-not $gpu) {
+        return @{ Code = 2; Message = "no eGPU attached (no $MatchDescription in the device tree) - nothing to disable" }
+    }
 
     $state = Get-DeviceState $gpu.InstanceId
     if ($state.Disabled -or $state.Status -eq 'Disabled') {
-        Write-Log "already disabled (ConfigFlags=0x$('{0:X}' -f $gpu.ConfigFlags)) - nothing to do"
-        return 3
+        return @{ Code = 3; Gpu = $gpu; State = $state
+            Message = "already disabled (ConfigFlags=0x$('{0:X}' -f $gpu.ConfigFlags)) - nothing to do" }
     }
 
     # A device that is present but not Started is not providing display output, so there is
@@ -557,9 +560,51 @@ function Invoke-Disable {
     # disconnected by hand minutes earlier, so only the iGPU was active, the "only active display
     # adapter" guard fired, and the log recorded an ERROR with exit 5 for a no-op.
     if ($state.Status -ne 'Started') {
-        Write-Log "device is not started (status=$($state.Status)) - nothing to disable"
-        return 3
+        return @{ Code = 3; Gpu = $gpu; State = $state
+            Message = "device is not started (status=$($state.Status)) - nothing to disable" }
     }
+
+    return @{ Code = 0; Gpu = $gpu; State = $state; Message = '' }
+}
+
+function Invoke-Check {
+    # Machine-readable "would tonight act?", used by the reminder. No side effects at all: it
+    # does not touch the device, the action lock or the stay-down marker, and it needs no admin.
+    #
+    # The nightly task always passes -Force, so the preflight is evaluated the same way here;
+    # otherwise the reminder would be skipped on the one night the disconnect is going to work.
+    $d = Get-DisableDecision
+    $code = $d.Code
+    $what = $d.Message
+    if ($code -eq 0) {
+        if (Test-Preflight -Force) {
+            $what = 'the nightly disconnect would stop the eGPU now'
+        } else {
+            # Only the non-waivable guard can land here, and it means the disconnect would do
+            # nothing either - so the reminder must stay quiet for the same reason.
+            $code = 5
+            $what = 'the safety guards would refuse the disconnect - nothing would happen tonight'
+        }
+    }
+    Write-Log $what
+    return $code
+}
+
+function Invoke-Disable {
+    # -StayDown is passed by the nightly task and by nothing else, so it is the precise marker
+    # for "this is the scheduled run". That is what lets -Action Pause skip the SCHEDULE without
+    # blocking a manual -Action Disable, which is an explicit request and must always be honoured.
+    if ($StayDown -and (Test-Pause)) {
+        Write-Log 'paused for today (-Action Pause) - skipping the scheduled disconnect'
+        return 0
+    }
+
+    $decision = Get-DisableDecision
+    if ($decision.Code -ne 0) {
+        Write-Log $decision.Message
+        return $decision.Code
+    }
+    $gpu = $decision.Gpu
 
     if (-not (Test-Preflight -Force:$Force)) { return 5 }
     if (-not (Enter-ActionLock)) { Write-Log 'another recovery action is running - aborting' 'ERROR'; return 4 }
@@ -789,6 +834,14 @@ function Invoke-Status {
     Write-Log "instance=$($gpu.InstanceId)"
     Write-Log "desc=$($gpu.Desc) present=$($state.Present) status=$($state.Status) problemCode=$($state.ProblemCode) configFlags=0x$('{0:X}' -f $gpu.ConfigFlags) hasDriverNode=$($gpu.HasParams)"
     Write-Log "externalMonitorDetected=$($mon.Attached) (source=$($mon.Source))"
+
+    # Say plainly whether tonight would do anything. "present=True status=Disconnected" is easy
+    # to misread as "the GPU is here" - it is only a leftover node, and the reminder asked that
+    # same misleading question once (see DESIGN 17).
+    $d = Get-DisableDecision
+    if ($d.Code -eq 0) { Write-Log 'tonight: the disconnect would stop this eGPU' }
+    else { Write-Log ("tonight: {0}" -f $d.Message) }
+
     Write-Log "logfile=$LogFile"
     foreach ($a in @(Get-DisplayAdapters)) { Write-Log ("adapter: {0} [{1}] {2}" -f $a.Name, $a.Status, $a.InstanceId) }
 
@@ -812,6 +865,7 @@ switch ($Action) {
     'Resume'  { $code = Invoke-Resume }
     'Restart' { $code = Invoke-Restart }
     'Status'  { $code = Invoke-Status }
+    'Check'   { $code = Invoke-Check }
     'Pause'   { $code = Invoke-Pause }
     'Unpause' { $code = Invoke-Unpause }
     'Off'     { $code = Invoke-TasksPower }

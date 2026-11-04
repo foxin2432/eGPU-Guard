@@ -314,27 +314,40 @@ together — which produced the dedup branch and no false warning.
 
 ## 17. A reminder must not contradict what actually happens
 
-With no dock attached the `23:55` task finds no device and does nothing. The `23:50` reminder
-used to appear regardless, announcing a disconnect that was not going to happen, and the log
-recorded the absence as `[ERROR]` — a red line on every such night, which is how a log stops
-being read.
+With no dock attached the nightly task finds no device and does nothing. The reminder used to
+appear regardless, announcing a disconnect that was not going to happen, and the log recorded the
+absence as `[ERROR]` — a red line on every such night, which is how a log stops being read.
 
 **Rules:**
 
-* The reminder is skipped when no matching eGPU is attached. This is the **default**, not an
-  opt-in flag, for two reasons: the scheduled task then needs no argument, and the behaviour
+* The reminder is shown only when the disconnect would actually act. This is the **default**, not
+  an opt-in flag, for two reasons: the scheduled task then needs no argument, and the behaviour
   cannot be left half-applied by a task that was never re-registered. `-Always` overrides it.
-* "No device attached" is `[INFO]`, not `[ERROR]`. Exit code 2 still marks *not found* for
-  callers; only the log level changed.
-* The presence check is **delegated** to `eGPU-Guard.ps1 -Action Status` (exit 0 = present,
-  2 = absent) instead of being reimplemented in the reminder. One device-matching rule, in one
+* "Nothing to do" is `[INFO]`, not `[ERROR]`. Exit code 2 still marks *not found* for callers;
+  only the log level changed.
+* The check is **delegated** to `eGPU-Guard.ps1 -Action Check` (0 = would act, 2 / 3 / 5 = would
+  do nothing) instead of being reimplemented in the reminder. One device-matching rule, in one
   place: a second copy would drift the day `-MatchDescription` or `-MatchDeviceId` changed.
 * The check **fails open**. A missing helper script, an unexpected exit code or an exception
   all end in the reminder being shown, because a cancelled reminder is a silently lost one.
-  Only an explicit "absent" skips it.
+  Only an explicit "nothing to do" skips it.
 
-All four branches are covered by an isolated test (a stub `eGPU-Guard.ps1` returning 2, 0, 1,
-and absent), so the fail-open behaviour is verified rather than assumed.
+**A device node is not a connected card.** The first version of this check asked
+`-Action Status`, which answers "is there a matching node in the device tree?". That is the wrong
+question, and on 2026-11-03 it produced exactly the contradiction this rule exists to prevent: the
+user had unplugged the dock, the node stayed in the registry, `Status` said
+`present=True status=Disconnected` and exited 0, the reminder appeared, and five minutes later the
+disconnect reported `device is not started (status=Disconnected) - nothing to disable` and did
+nothing. "Present" is a registry fact; "connected" is a PCIe tunnel that has to be trained.
+
+`-Action Check` therefore asks the same question the action asks, through the same function
+(`Get-DisableDecision`), with the preflight evaluated the way the nightly task evaluates it
+(`-Force`). It cannot drift from the real decision, because there is only one decision.
+
+All branches are covered: an isolated test with a stub `eGPU-Guard.ps1` returning 0, 2, 3, 5, an
+unexpected code and no helper at all (the last three must fail open and show the window), plus
+live checks on the reference machine for 2 (bogus device name), 3 (node present but disconnected)
+and 5 (the only active display adapter).
 
 ## 18. Opting out must be easy, reversible, and self-expiring
 

@@ -21,8 +21,9 @@ automatically afterwards — without having to remember to do either.
 `eGPU-Guard` registers a small set of Windows scheduled tasks that do exactly that:
 
 * **23:53** — a reminder window appears in the bottom-right corner with a sound, and closes
-  itself after a few seconds. It is skipped when no eGPU is attached, because there would be
-  nothing to disconnect.
+  itself after a few seconds. It is shown **only if the disconnect would actually do something**:
+  no eGPU attached, or one that is not running (dock off, tunnel down, already stopped), and it
+  stays quiet.
 * **23:58** — the eGPU is disabled cleanly (`pnputil /disable-device`), and the desktop moves
   to the integrated GPU.
 * **On every boot** — the eGPU is enabled automatically as early as Windows allows, and the
@@ -149,7 +150,8 @@ not a hard-coded string.
 | `Enable` | Scans the bus and enables the device if present but not started |
 | `Resume` | Clears the stay-down window and enables the device — no reboot needed |
 | `Restart` | Removes the node and rescans. **Manual use only** — see below |
-| `Status` | Prints the device state, whether a monitor is attached, and why it is not restartable |
+| `Status` | Prints the device state, whether a monitor is attached, whether tonight would disconnect anything, and why it is not restartable |
+| `Check` | Answers "would tonight actually disconnect anything?" through the exit code, with no side effects. This is what the reminder asks |
 | `Pause` | Skips **tonight's** scheduled disconnect. Needs no admin; expires at midnight |
 | `Unpause` | Cancels a pending skip |
 | `Off` | Disables every scheduled task. Needs admin, reversible |
@@ -189,6 +191,10 @@ and `On` restores the schedule exactly as it was.
 | 4 | Operation failed |
 | 5 | Refused by a safety check |
 | 6 | Needs administrator rights and the prompt was refused |
+
+For `-Action Check` the same numbers answer a different question — 0 means "the nightly
+disconnect would act now", and 2 / 3 / 5 mean "nothing would happen tonight", which is what makes
+the reminder stay quiet.
 
 ## Uninstall
 
@@ -342,7 +348,7 @@ assume NVIDIA except for the shipped defaults.
 The installer passes none of these, so edit the defaults or change the task arguments.
 
 `eGPU-Notify.ps1` (the nightly reminder) takes `-Seconds` (how long the window stays up,
-default 5), `-NoSound`, `-Always` (show it even when no eGPU is attached), and `-Title` /
+default 5), `-NoSound`, `-Always` (show it even when nothing would be disconnected), and `-Title` /
 `-Body` for the text.
 
 ## Troubleshooting
@@ -412,8 +418,8 @@ into these files has broken parsing before.
 
 `eGPU-Guard` 注册几个 Windows 计划任务来完成：
 
-* **23:53** — 右下角弹出提醒窗口并播放提示音，几秒后自动关闭。**没接显卡时不弹**，因为
-  那时并没有东西需要断开。
+* **23:53** — 右下角弹出提醒窗口并播放提示音，几秒后自动关闭。**只有今晚真的会断开时才弹**：
+  没接显卡、或者显卡没在运行（扩展坞没通电、隧道没起来、已经停用），都不弹。
 * **23:58** — 用 `pnputil /disable-device` 干净地禁用外接显卡，桌面自动回到核显。
 * **每次开机** — 显卡已接上但未启动时，Windows 一允许就自动启用；**显卡起来后看门狗立即
   退出**，不留下常驻进程——显卡正常运行后它已无事可做。
@@ -522,7 +528,8 @@ cd eGPU-Guard
 | `Enable` | 扫描总线，若设备存在但未启动则启用 |
 | `Resume` | 取消"保持断开"并立即启用显卡，**无需重启** |
 | `Restart` | 移除设备节点并重新扫描。**仅供人工使用**，原因见下 |
-| `Status` | 打印设备状态、是否接了显示器、以及为什么无法重启 |
+| `Status` | 打印设备状态、是否接了显示器、今晚会不会真的断开、以及为什么无法重启 |
+| `Check` | 用退出码回答"今晚到底会不会断开"，无任何副作用。提醒就是问它 |
 | `Pause` | 跳过**今晚**的定时断开，无需管理员，零点自动失效 |
 | `Unpause` | 取消尚未生效的跳过 |
 | `Off` | 禁用全部计划任务（需要管理员，可逆） |
@@ -559,6 +566,9 @@ cd eGPU-Guard
 | 4 | 操作失败 |
 | 5 | 被安全检查拒绝 |
 | 6 | 需要管理员权限，但请求被拒绝 |
+
+`-Action Check` 用同样的数字回答另一个问题：`0` = 今晚真的会断开；`2`／`3`／`5` = 今晚什么
+都不会发生——提醒正是靠它保持安静。
 
 ## 卸载
 
@@ -698,7 +708,7 @@ Windows 以同样方式暴露的显卡都能用——除了默认值以外，代
 安装脚本不传这些参数，所以要么改默认值，要么改任务的参数。
 
 `eGPU-Notify.ps1`（夜间提醒）有 `-Seconds`（窗口停留秒数，默认 5）、`-NoSound`、
-`-Always`（即使没接显卡也弹），以及 `-Title` / `-Body` 用于自定义文字。提醒里的时间由安装
+`-Always`（即使今晚什么都不做也弹），以及 `-Title` / `-Body` 用于自定义文字。提醒里的时间由安装
 脚本按 `-DisableTime` 自动写入 `-Body`，不会出现"提示说 23:55、实际 23:58"的错位。
 
 ## 排查

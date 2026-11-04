@@ -160,9 +160,9 @@ function New-GuardAction {
         -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" {1}' -f $guardScript, $quoted)
 }
 
-# No extra argument needed: skipping the reminder when no eGPU is attached is the script's
-# default, so the deployed task needs no flag and the behaviour cannot be left half-applied by
-# an unregistered task. -Always forces the window regardless.
+# No extra argument needed: skipping the reminder when nothing would actually be disconnected is
+# the script's default, so the deployed task needs no flag and the behaviour cannot be left
+# half-applied by an unregistered task. -Always forces the window regardless.
 #
 # -Body carries the actual disconnect time. Hard-coding it in the script would let the reminder
 # announce one time while the task fires at another - a contradiction that no test would catch,

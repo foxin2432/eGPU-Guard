@@ -37,19 +37,21 @@ param(
 
     [switch]$NoSound,
 
-    # By default the reminder is SKIPPED when no matching eGPU is attached.
+    # By default the reminder is SKIPPED when tonight's disconnect would not do anything: no
+    # matching eGPU at all, or one that is present but not running (dock off, tunnel down, already
+    # stopped). A node left in the registry is not a connected card.
     #
     # Without this the window appears every night regardless, announcing a disconnect that is
-    # not going to happen: with no dock attached the nightly task finds no device and does
-    # nothing, so the reminder and the actual behaviour contradict each other.
+    # not going to happen, so the reminder and the actual behaviour contradict each other.
     #
     # Skipping is the default rather than something the caller opts into, so the scheduled task
     # needs no extra argument. That also means the behaviour cannot be left half-applied by an
     # unregistered task. Pass -Always to force the window regardless.
     #
-    # The presence check is DELEGATED to eGPU-Guard.ps1 -Action Status rather than reimplemented
-    # here. That keeps the device matching rule (-MatchDescription / -MatchDeviceId) in exactly
-    # one place; a second copy would silently drift the day those parameters change.
+    # The check is DELEGATED to eGPU-Guard.ps1 -Action Check rather than reimplemented here: it
+    # asks whether tonight's disconnect would actually do anything, which keeps the device
+    # matching rule (-MatchDescription / -MatchDeviceId / -MatchVendorId) in exactly one place.
+    # "Is a node present?" would be the wrong question - see the note at the call site.
     [switch]$Always,
 
     [string]$LogFile = "$env:ProgramData\eGPU-Guard\eGPU-Guard.log"
@@ -127,7 +129,13 @@ if (-not $Always) {
         $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         # Double quotes are required: Windows strips " but not ', so a single-quoted path would
         # be taken literally, apostrophes included, and the child would fail to start.
-        $argLine = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Action Status' -f $guard
+        #
+        # -Action Check, not Status: the question is not "is there a device node?" but "would
+        # tonight's disconnect actually do anything?". Those differ. The node survives in the
+        # registry after the dock is switched off, so Status answers "present" (exit 0) on a
+        # night with no GPU attached - which is how the reminder got shown on 2026-11-03 while
+        # the 23:58 action correctly found nothing to do.
+        $argLine = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Action Check' -f $guard
         $rc = $null
         try {
             $proc = Start-Process -FilePath $ps -WindowStyle Hidden -Wait -PassThru -ArgumentList $argLine
@@ -135,10 +143,13 @@ if (-not $Always) {
         } catch {
             Write-Log -Level 'WARN' -Message "device check failed ($($_.Exception.Message)) - showing the reminder anyway"
         }
-        # eGPU-Guard.ps1 -Action Status: 0 = the eGPU is present, 2 = it is not.
-        # Any other outcome (crash, timeout, unexpected code) fails open as well.
-        if ($rc -eq 2) {
-            Write-Log -Message 'no eGPU attached - reminder skipped (pass -Always to show it anyway)'
+        # eGPU-Guard.ps1 -Action Check: 0 = the disconnect would act now, 2 = no device node,
+        # 3 = the device is there but not running (or already disabled), 5 = the safety guards
+        # would refuse. Everything except 0 means "nothing to warn about".
+        # A crash or an unexpected code fails OPEN, so a bug here cannot silently cancel the
+        # reminder on a night when it was needed.
+        if ($rc -eq 2 -or $rc -eq 3 -or $rc -eq 5) {
+            Write-Log -Message "nothing would be disconnected tonight (check exit=$rc) - reminder skipped (pass -Always to show it anyway)"
             exit 0
         }
     }
