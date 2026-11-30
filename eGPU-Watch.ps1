@@ -170,6 +170,14 @@ function Get-EGpuNode {
     # Fast path: one registry read. pnputil is only consulted when the node exists.
     # A successful lookup is cached: the instance id only changes when the bus
     # re-enumerates the device, and that is exactly when the cached path stops resolving.
+    #
+    # A USB4 eGPU can enumerate twice at the same PCI location: a premature node while the
+    # tunnel is still training, then the real one. Windows marks the premature node with
+    # CONFIGFLAG_POSSIBLE_DUPLICATE (0x20) in ConfigFlags. Picking the first key meant watching
+    # that duplicate, whose status is permanently Disconnected, so the watcher never saw the
+    # real card (2026-11-26 onwards). Candidates are ranked instead: usable, then disabled,
+    # then duplicates - and a duplicate is never cached, so the real node is picked up as soon
+    # as it appears.
     if ($SimulateAbsent) { return $null }
     if ($script:CachedNode) {
         if (Test-Path -LiteralPath ("HKLM:\SYSTEM\CurrentControlSet\Enum\PCI\" + ($script:CachedNode -replace '^PCI\\', ''))) {
@@ -179,14 +187,25 @@ function Get-EGpuNode {
     }
     $parents = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\PCI' -ErrorAction SilentlyContinue |
         Where-Object { $_.PSChildName -like "$DeviceKeyPrefix*" })
+    $best = $null
+    $bestRank = 99
     foreach ($parent in $parents) {
-        $inst = @(Get-ChildItem -LiteralPath $parent.PSPath -ErrorAction SilentlyContinue | Select-Object -First 1)
-        if ($inst.Count -gt 0) {
-            $script:CachedNode = "PCI\$($parent.PSChildName)\$($inst[0].PSChildName)"
-            return $script:CachedNode
+        foreach ($inst in @(Get-ChildItem -LiteralPath $parent.PSPath -ErrorAction SilentlyContinue)) {
+            $vals = Get-ItemProperty -LiteralPath $inst.PSPath -ErrorAction SilentlyContinue
+            $flags = if ($vals) { [int]$vals.ConfigFlags } else { 0 }
+            $zero = [bool]($parent.PSChildName -match 'SUBSYS_0{8}')
+            $rank = if ($flags -band 0x20) { if ($zero) { 3 } else { 2 } }
+                    elseif ($flags -band 0x1) { 1 }
+                    else { 0 }
+            if ($rank -lt $bestRank) {
+                $bestRank = $rank
+                $best = "PCI\$($parent.PSChildName)\$($inst.PSChildName)"
+            }
         }
     }
-    return $null
+    if (-not $best) { return $null }
+    if ($bestRank -lt 2) { $script:CachedNode = $best }
+    return $best
 }
 
 function Get-LocalizedPnpMap {

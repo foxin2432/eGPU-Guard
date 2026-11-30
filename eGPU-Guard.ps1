@@ -229,10 +229,43 @@ function Initialize-Console {
     try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 }
 
+function Get-NodeRank {
+    # Sort key for competing nodes of the same device. Kept separate so the rule can be tested
+    # with synthetic inputs (eGPU-Watch.ps1 carries the same rule inline: it must stay a
+    # standalone script, see DESIGN 4).
+    #
+    #   0  usable node (normal state, not disabled)
+    #   1  deliberately disabled node - Enable must still find it
+    #   2  node Windows marked CONFIGFLAG_POSSIBLE_DUPLICATE (0x20)
+    #   3  as 2, and it also has the zero subsystem id of a premature enumeration
+    param([int]$ConfigFlags, [string]$TypeKey)
+    if ($ConfigFlags -band 0x20) {
+        if ($TypeKey -match 'SUBSYS_0{8}') { return 3 }
+        return 2
+    }
+    if ($ConfigFlags -band 0x1) { return 1 }
+    return 0
+}
+
 function Get-EGpuInstanceId {
     # NOTE on registry quirks that cost real debugging time:
     #   * the child of ...\Enum\PCI is a device *type* key, the instance key is one level deeper
     #   * Splitting/Join-Path on registry paths is unsafe: '&' must go through -LiteralPath
+    #
+    # A USB4 eGPU can enumerate TWICE at the same PCI location: once while the tunnel is still
+    # training (subsystem id 00000000, no usable driver) and then properly. Windows flags the
+    # premature node itself with CONFIGFLAG_POSSIBLE_DUPLICATE (0x20) in ConfigFlags, so this is
+    # the OS telling us which node not to use - not a guess of ours.
+    #
+    # Returning whichever instance key happened to sort first meant matching that duplicate,
+    # whose status stays Disconnected forever. Every action then answered "nothing to disable" /
+    # "nothing to enable" while the real GPU was running. The duplicate appeared on 2026-11-26
+    # and never went away, and the 2026-11-29 nightly disconnect silently did nothing because of
+    # it (SUBSYS_00000000 = duplicate, SUBSYS_89741043 = the real card).
+    #
+    # Ordering: a usable node first, then a deliberately disabled one, then duplicates. The sort
+    # matters because every caller takes the first element.
+    $found = @()
     $parents = Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\PCI' -ErrorAction SilentlyContinue |
         Where-Object { $_.PSChildName -like "$script:DeviceIdPrefix*" }
     foreach ($parent in $parents) {
@@ -241,15 +274,21 @@ function Get-EGpuInstanceId {
             if (-not $vals) { continue }
             $desc = ($vals.DeviceDesc -replace '^@[^;]*;', '')
             if ($desc -notlike "*$MatchDescription*") { continue }
-            [pscustomobject]@{
+            $flags = [int]$vals.ConfigFlags
+            $zero = [bool]($parent.PSChildName -match 'SUBSYS_0{8}')
+            $found += [pscustomobject]@{
                 InstanceId  = "PCI\$($parent.PSChildName)\$($inst.PSChildName)"
                 RegPath     = $inst.Name
                 Desc        = $desc
-                ConfigFlags = [int]$vals.ConfigFlags
+                ConfigFlags = $flags
+                Duplicate   = [bool]($flags -band 0x20)
+                ZeroSubsys  = $zero
                 HasParams   = Test-Path -LiteralPath "$($inst.Name)\Device Parameters"
+                Rank        = Get-NodeRank -ConfigFlags $flags -TypeKey $parent.PSChildName
             }
         }
     }
+    return @($found | Sort-Object -Property Rank)
 }
 
 function Invoke-Pnputil {
@@ -538,7 +577,17 @@ function Get-DisableDecision {
     # present=True status=Disconnected - so "a node exists" is not "there is a GPU to stop".
     #
     # Codes: 0 = would disable, 2 = no node at all, 3 = nothing to do (disabled, or not started).
-    $gpu = Get-EGpuInstanceId | Select-Object -First 1
+    $nodes = @(Get-EGpuInstanceId)
+    $gpu = $nodes | Select-Object -First 1
+
+    # Say it out loud when more than one node matched. Without this line the 2026-11-26..11-30
+    # failures were invisible: every action looked correct, it was simply looking at the wrong
+    # node, and only the subsystem id in a Status dump gave it away.
+    if ($nodes.Count -gt 1) {
+        $dups = @($nodes | Where-Object { $_.Duplicate }).Count
+        Write-Log ("nodes={0} using={1} ignored={2} (marked CONFIGFLAG_POSSIBLE_DUPLICATE)" -f $nodes.Count, ($gpu.InstanceId -replace '^PCI\\', ''), $dups)
+    }
+
     # No device is the normal situation when the dock is switched off, not a fault. Logging it
     # as ERROR put a red line in the log on every such night, which is exactly how a log stops
     # being read. Exit code 2 still marks "not found" for callers.

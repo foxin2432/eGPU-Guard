@@ -344,6 +344,10 @@ nothing. "Present" is a registry fact; "connected" is a PCIe tunnel that has to 
 (`Get-DisableDecision`), with the preflight evaluated the way the nightly task evaluates it
 (`-Force`). It cannot drift from the real decision, because there is only one decision.
 
+There is a second way this question gets a wrong answer: the card can have two nodes, one of them
+a leftover duplicate. That is rule 21, and from 2026-11-26 it silenced the reminder and the
+disconnect in a different way than the case above.
+
 All branches are covered: an isolated test with a stub `eGPU-Guard.ps1` returning 0, 2, 3, 5, an
 unexpected code and no helper at all (the last three must fail open and show the window), plus
 live checks on the reference machine for 2 (bogus device name), 3 (node present but disconnected)
@@ -445,3 +449,38 @@ reported `no TESTCARD found in the device tree` and the reminder said
 are reading the same file. Invalid values (`24:00`, `Mon`, `2783`, a reminder later than the
 disconnect) are all rejected with a reason, and a corrupt file falls back to the defaults without
 throwing.
+
+## 21. One PCI location can hold two device nodes
+
+A USB4 eGPU can enumerate **twice at the same PCI location**. The first enumeration happens while
+the tunnel is still training: the node gets a zero subsystem id (`SUBSYS_00000000`), no working
+driver instance, and a status that never becomes `Started`. The second enumeration, once the link
+is trained, is the real card. Windows knows this is a duplicate and says so itself: the premature
+node is marked `CONFIGFLAG_POSSIBLE_DUPLICATE` (`0x20`) in its `ConfigFlags`.
+
+Matching a device by "the instance key that sorts first" therefore matched the duplicate, because
+`SUBSYS_00000000` sorts before `SUBSYS_89741043`. From 2026-11-26, when such a duplicate first
+appeared on the reference machine and stayed, every action answered *nothing to disable* / *nothing
+to enable* while the real GPU was running - and the disconnect on 2026-11-29 and 2026-11-30
+silently did nothing at all. The reminder stayed quiet too, for the same reason.
+
+**Rules:**
+
+* Candidates are **ranked, not first-match**. `0` usable node, `1` deliberately disabled (so
+  `Enable` can still find it), `2` flagged `CONFIGFLAG_POSSIBLE_DUPLICATE`, `3` flagged duplicate
+  *and* carrying the zero subsystem id. The zero subsystem id only breaks a tie between two nodes
+  Windows flagged alike.
+* The flag comes from the OS, not from a guess about the hardware. Nothing is inferred from the
+  device name, the driver version or the ordering of registry keys.
+* A duplicate is **never acted on** and **never removed**. It is a leftover, and removing device
+  nodes is the one operation that once cost a whole boot (rule 2).
+* `eGPU-Watch.ps1` carries the same ranking inline: it must stay a standalone script (rule 6), so
+  it cannot dot-source the guard. Its cache only stores non-duplicate nodes, so a real node that
+  appears later is picked up on the next poll instead of being shadowed forever.
+* The condition is **logged** (`nodes=2 using=... ignored=1`), because this failure is invisible
+  otherwise: every line looks correct while the wrong node is being examined. Finding it the first
+  time took diffing subsystem ids across a week of log lines.
+
+Verified by unit-testing the ranking with synthetic flags (`0x0`, `0x1`, `0x20`, `0x20` + zero
+subsystem, `0x21` + zero) and against the live registry, where the real node ranks `0`, the
+duplicate ranks `3`, and `Status`, `Check`, the reminder and the watcher all agree on the choice.

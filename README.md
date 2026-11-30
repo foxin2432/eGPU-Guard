@@ -362,6 +362,12 @@ Check that the task arguments end with `-Force -StayDown`. Without `-Force` the 
 the monitor attached to the GPU and refuses (exit 5) — silently, from the scheduler's point of
 view.
 
+If the log says `device is not started (status=Disconnected) - nothing to disable` while the GPU
+is clearly running, look for a `nodes=2 … ignored=1` line next to it: the same card enumerated
+twice, and the tool used to pick the leftover node. The duplicate carries a zero subsystem id
+(`SUBSYS_00000000`) and `configFlags=0x20`. Current versions rank the nodes and ignore it; if you
+are on an older one, update. Nothing needs cleaning up — the leftover is harmless once ignored.
+
 **The GPU disappears from Device Manager entirely.**
 A `remove-device` was issued while the tunnel was not up. Power-cycle the dock (PSU off for at
 least 10 s) and, if this happened without you running `-Action Restart`, please open an issue:
@@ -720,6 +726,12 @@ Windows 以同样方式暴露的显卡都能用——除了默认值以外，代
 **夜间没有断开。**
 检查任务参数是否以 `-Force -StayDown` 结尾。缺 `-Force` 时，预检查会因为显卡上接着显示器
 而拒绝执行（退出码 5），而从计划任务的角度看这是静默失败。
+
+如果日志写着 `device is not started (status=Disconnected) - nothing to disable`，但显卡明
+明在运行，就看旁边有没有 `nodes=2 … ignored=1`：同一张卡被枚举成了两个节点，而旧版本挑中
+了那个残留节点。残留节点的特征是子系统 ID 全零（`SUBSYS_00000000`）且 `configFlags=0x20`。
+当前版本会对节点排序并忽略它；如果你用的是旧版本，更新即可。残留节点不需要清理，忽略之后就
+没有影响了。
 
 **显卡从设备管理器里彻底消失了。**
 说明隧道没起来时被发了 `remove-device`。给扩展坞断电重启（关电源至少 10 秒）。如果这发生在
