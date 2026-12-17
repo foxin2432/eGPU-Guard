@@ -103,3 +103,11 @@ jobs:
             throw 'the shipped config is not what the writer produces - a Settings save would reformat it'
           }
           Write-Host "config OK: $($cfg.DisableTime) / $($cfg.NotifyTime) / $($cfg.Days -join ',')"
+
+      - name: Run isolated behavior tests on Windows PowerShell
+        shell: powershell
+        run: |
+          foreach ($suite in 'guard', 'config-menu', 'installer') {
+            & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ".\tests\$suite.ps1"
+            if ($LASTEXITCODE -ne 0) { throw "$suite failed ($LASTEXITCODE)" }
+          }

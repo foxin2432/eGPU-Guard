@@ -52,9 +52,9 @@ refusing unsupported action 'Restart' - the watcher only enables
 
 ## 3. A deliberate stop must be distinguishable from a fault
 
-**Rule:** `-StayDown` writes a marker that records the **boot time** it was created in. The
-watcher skips all recovery while the marker is valid, and treats it as stale once the boot time
-differs.
+**Rule** `-StayDown` records the boot time. Both the watcher and the automatic boot/logon
+fallback check this marker while holding the action lock. Only a new boot or explicit
+manual `Enable` or `Resume` ends the hold.
 
 **Why:** the watcher's whole purpose is "not started → start it", which is the exact opposite
 of what the nightly disconnect wants. The two fought each other and the disconnect lost:
@@ -126,20 +126,14 @@ retry loop. Measured cost of the primitives used instead:
 
 ## 7. Absence must be free
 
-**Rule:** with no eGPU attached, the watcher does one registry lookup per tick and nothing else.
-
-**Why:** on a machine without the dock the tool must be indistinguishable from not being
-installed. Measured over 15 s with no device: **0 ms of CPU, 0 child processes**, and exactly
-three log lines at startup followed by silence.
+The watcher skips display enumeration if no matching PCI keys exist. While waiting for hardware it occasionally requests a bus scan.
 
 ## 8. Locale-independent `pnputil` parsing
 
-**Rule:** parse only status **values** and numeric problem codes; labels are unreliable.
-
-**Why:** `pnputil` localises its labels. Interactively it prints `Status:`; when its output is
-redirected or hidden (as under Task Scheduler) it prints `状态:`. Only the values — `Started`,
-`Disabled`, `Problem`, and so on — are stable, and even those are localised, so the parser
-matches against a code-point table built at runtime.
+The shared parser accepts English and Simplified Chinese instance, description and status
+labels and values. It accepts both ASCII and full-width colons. Unreadable records remain
+`Unknown`. The display preflight requires the target and a different instance to be `Started`
+in the connected display class. Empty or inconclusive results cause a refusal even with `-Force`.
 
 Related traps that cost real debugging time:
 
@@ -344,9 +338,8 @@ nothing. "Present" is a registry fact; "connected" is a PCIe tunnel that has to 
 (`Get-DisableDecision`), with the preflight evaluated the way the nightly task evaluates it
 (`-Force`). It cannot drift from the real decision, because there is only one decision.
 
-There is a second way this question gets a wrong answer: the card can have two nodes, one of them
-a leftover duplicate. That is rule 21, and from 2026-11-26 it silenced the reminder and the
-disconnect in a different way than the case above.
+When several nodes match, both callers use the current display snapshot to select an instance.
+Section 21 describes why the old logs cannot identify which other nodes were active.
 
 All branches are covered: an isolated test with a stub `eGPU-Guard.ps1` returning 0, 2, 3, 5, an
 unexpected code and no helper at all (the last three must fail open and show the window), plus
@@ -365,8 +358,7 @@ was added: `-Action Pause` (one night), `-Action Off` (the whole schedule).
   from another day. A one-night skip therefore cannot quietly become permanent — the failure
   that would matter most, because the machine would stop disconnecting and nothing would say so.
 * **The pause must not block a manual `Disable`.** An explicit request outranks a schedule
-  setting. `-StayDown` is the discriminator, because the nightly task passes it and nothing else
-  does — no new argument, and therefore no re-registration, is needed to tell them apart.
+  setting. Scheduled runs pass `-ScheduledTime` and `-ScheduledDays`. See section 22.
 * **The reminder honours the pause too.** Announcing a disconnect that will not happen is the
   same contradiction rule 17 exists to prevent.
 * **`Off` disables the tasks rather than unregistering them.** Every trigger and argument
@@ -450,37 +442,32 @@ are reading the same file. Invalid values (`24:00`, `Mon`, `2783`, a reminder la
 disconnect) are all rejected with a reason, and a corrupt file falls back to the defaults without
 throwing.
 
-## 21. One PCI location can hold two device nodes
+## 21. Multiple PCI nodes can match the same card
 
-A USB4 eGPU can enumerate **twice at the same PCI location**. The first enumeration happens while
-the tunnel is still training: the node gets a zero subsystem id (`SUBSYS_00000000`), no working
-driver instance, and a status that never becomes `Started`. The second enumeration, once the link
-is trained, is the real card. Windows knows this is a duplicate and says so itself: the premature
-node is marked `CONFIGFLAG_POSSIBLE_DUPLICATE` (`0x20`) in its `ConfigFlags`.
+Windows can retain several matching keys after a dock is unplugged. A stale key can sort
+before the live one. The old logs only recorded the selected node, so they cannot establish
+how the other node was behaving at that time.
 
-Matching a device by "the instance key that sorts first" therefore matched the duplicate, because
-`SUBSYS_00000000` sorts before `SUBSYS_89741043`. From 2026-11-26, when such a duplicate first
-appeared on the reference machine and stayed, every action answered *nothing to disable* / *nothing
-to enable* while the real GPU was running - and the disconnect on 2026-11-29 and 2026-11-30
-silently did nothing at all. The reminder stayed quiet too, for the same reason.
+`eGPU-Devices.ps1` filters by vendor, device ID and literal description. The guard and watcher
+join those candidates to a fresh display-class snapshot by full instance ID. A running node
+ranks first, followed by disabled, stopped, problem, unknown and disconnected nodes. When
+states tie, prefer a nonzero subsystem and then sort by instance ID. The watcher checks again
+after acquiring the lock and drops the prior plan if the chosen instance has changed.
 
-**Rules:**
+The [Windows SDK](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/RegStr.h)
+defines `0x20` as `CONFIGFLAG_REINSTALL`. Neither this bit nor a zero subsystem establishes a
+duplicate. Multiple matches are logged with the selected instance ID and observed state.
 
-* Candidates are **ranked, not first-match**. `0` usable node, `1` deliberately disabled (so
-  `Enable` can still find it), `2` flagged `CONFIGFLAG_POSSIBLE_DUPLICATE`, `3` flagged duplicate
-  *and* carrying the zero subsystem id. The zero subsystem id only breaks a tie between two nodes
-  Windows flagged alike.
-* The flag comes from the OS, not from a guess about the hardware. Nothing is inferred from the
-  device name, the driver version or the ordering of registry keys.
-* A duplicate is **never acted on** and **never removed**. It is a leftover, and removing device
-  nodes is the one operation that once cost a whole boot (rule 2).
-* `eGPU-Watch.ps1` carries the same ranking inline: it must stay a standalone script (rule 6), so
-  it cannot dot-source the guard. Its cache only stores non-duplicate nodes, so a real node that
-  appears later is picked up on the next poll instead of being shadowed forever.
-* The condition is **logged** (`nodes=2 using=... ignored=1`), because this failure is invisible
-  otherwise: every line looks correct while the wrong node is being examined. Finding it the first
-  time took diffing subsystem ids across a week of log lines.
+## 22. Missed starts and schedule changes
 
-Verified by unit-testing the ranking with synthetic flags (`0x0`, `0x1`, `0x20`, `0x20` + zero
-subsystem, `0x21` + zero) and against the live registry, where the real node ranks `0`, the
-duplicate ranks `3`, and `Status`, `Check`, the reminder and the watcher all agree on the choice.
+The disconnect task has catch-up disabled. It carries the installed time and weekdays to
+avoid picking up pending edits. Before locking and again before disabling, the guard checks
+the pause and local clock against the half-open interval `[due, due + 90 seconds)` on the
+same date. Legacy SYSTEM tasks without schedule arguments fall back to the configuration.
+Automatic recovery retains catch-up and respects the current boot marker.
+
+The installer exports matching tasks before registration. It checks the actions and enabled
+states before removing stale times. On failure it attempts rollback in reverse order and
+reports restoration errors. Backups are in memory, so they cannot survive a power loss.
+The menu checks visible weekly triggers and reminder text, and identifies results inferred
+from the reminder when SYSTEM tasks cannot be read.

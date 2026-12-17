@@ -44,33 +44,111 @@ function Invoke-Guard {
     return $LASTEXITCODE
 }
 
-function Get-TonightState {
-    # Delegated on purpose (see the header): parse the one line Status already computes.
-    $out = & $ps -NoProfile -ExecutionPolicy Bypass -File $guard -Action Status 2>&1
-    $line = @($out | Where-Object { $_ -match 'pausedTonight=(\w+)' }) | Select-Object -First 1
-    if ($line -and $line -match 'pausedTonight=(\w+)') {
-        if ($Matches[1] -eq 'True') { return 'PAUSED - nothing happens tonight' }
-        $c = Get-GuardConfig -Path $configPath -Quiet
-        return ('will run at {0} ({1})' -f $c.DisableTime, (@($c.Days) -join ','))
+function Get-GuardScheduleState {
+    # A non-admin often sees only Notify. Its weekly trigger and embedded -Body still
+    # let us compare both times and the nights with the settings on disk.
+    param($Config, [array]$Tasks, [datetime]$Now)
+    $notify = @($Tasks | Where-Object { $_.TaskName -match '^eGPU-Guard-\d{3,4}-Notify$' })
+    $disable = @($Tasks | Where-Object { $_.TaskName -match '^eGPU-Guard-\d{3,4}-Disable$' })
+    if ($notify.Count -gt 1 -or $disable.Count -gt 1) { return 'Schedule unknown (multiple tasks, check installation)' }
+    if (-not $notify.Count) { return 'Schedule unknown (reminder task missing or inaccessible)' }
+    $visible = $notify + $disable
+    $off = @($visible | Where-Object { $_.State -eq 'Disabled' }).Count
+    if ($off -eq $visible.Count) {
+        if ($disable.Count) { return 'Schedule OFF' }
+        return 'Schedule appears OFF (reminder disabled, disconnect task not visible)'
     }
-    return 'unknown'
+    if ($off) { return 'Schedule inconsistent (one task is disabled)' }
+    $mask = 0
+    foreach ($day in $Config.Days) { $mask = $mask -bor (1 -shl [int][DayOfWeek]$day) }
+    $pending = 'Settings pending application (registered schedule differs)'
+    foreach ($task in $visible) {
+        if ($task.State -notin 'Ready', 'Running', 'Queued' -or -not $task.Triggers -or @($task.Triggers).Count -ne 1) {
+            return 'Schedule unknown (cannot verify task state or triggers)'
+        }
+        $trigger = $task.Triggers[0]
+        $start = [datetime]::MinValue
+        if (-not $trigger.DaysOfWeek -or -not [datetime]::TryParse([string]$trigger.StartBoundary,
+            [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$start)) {
+            return 'Schedule unknown (cannot read weekly trigger)'
+        }
+        if ($trigger.Enabled -eq $false) { return 'Schedule inactive (trigger disabled)' }
+        if ($trigger.WeeksInterval -and $trigger.WeeksInterval -ne 1) { return $pending }
+        $isNotify = $task.TaskName -like '*-Notify'
+        $expected = if ($isNotify) { $Config.NotifyTime } else { $Config.DisableTime }
+        if ($start.ToString('HH:mm:ss', [cultureinfo]::InvariantCulture) -ne "${expected}:00" -or
+            [int]$trigger.DaysOfWeek -ne $mask) { return $pending }
+        if ($isNotify) {
+            if (-not $task.Actions -or @($task.Actions).Count -ne 1 -or $task.Actions[0].Arguments -notmatch '(?:^|\s)-Body\s+"([^"]*)"') {
+                return 'Schedule unknown (cannot verify reminder text)'
+            }
+            $body = '{0} will stop the {1}. Save your work / close games now.' -f $Config.DisableTime, $Config.MatchDescription
+            if ($Matches[1] -cne $body) { return $pending }
+        }
+        if ($start.Date -gt $Now.Date) { return 'No schedule today (trigger starts later)' }
+    }
+    $source = if (-not $disable.Count) { ' (inferred from reminder, disconnect task not visible)' } else { '' }
+    if (-not ($mask -band (1 -shl [int]$Now.DayOfWeek))) { return "No schedule today$source" }
+    $time = $Config.DisableTime
+    if ([string]::CompareOrdinal($Now.ToString('HH:mm', [cultureinfo]::InvariantCulture), $time) -gt 0) {
+        return "Scheduled time $time has passed$source"
+    }
+    return "Scheduled at $time$source"
+}
+
+function Get-GuardMenuState {
+    param($Config, [array]$Tasks, [string[]]$StatusLines, [datetime]$Now = (Get-Date))
+    try { $summary = @(Get-GuardScheduleState $Config $Tasks $Now) }
+    catch { $summary = @('Schedule unknown (cannot read task details)') }
+    $status = $StatusLines -join "`n"
+    if ($status -match '\bpausedTonight=(True|False)\b') {
+        if ($Matches[1] -eq 'True') { $summary += 'PAUSED' }
+    } else { $summary += 'pause state unknown' }
+    if ($status -match '\bdeviceStatus=(\w+)\b') {
+        $device = $Matches[1]
+        switch ($device) {
+            'Started'      { $summary += 'eGPU running now' }
+            'Absent'       { $summary += 'no eGPU detected now' }
+            'Disconnected' { $summary += 'eGPU disconnected now' }
+            default        { $summary += "eGPU $device now" }
+        }
+    } else { $summary += 'device status unknown' }
+    return $summary -join ' | '
+}
+
+function Get-TonightState {
+    $c = Get-GuardConfig -Path $configPath -Quiet
+    try { $tasks = @(Get-ScheduledTask -TaskName 'eGPU-Guard-*' -ErrorAction SilentlyContinue) }
+    catch { $tasks = @() }
+    try { $out = @(& $ps -NoProfile -ExecutionPolicy Bypass -File $guard -Action Status 2>&1) }
+    catch { $out = @() }
+    Get-GuardMenuState -Config $c -Tasks $tasks -StatusLines $out
 }
 
 function Read-Days {
     # Accepts 3-letter or full English names, comma separated; empty means "keep as is".
     param($Current)
     $default = (@($Current) -join ',')
-    $raw = Read-Host ("  Nights (comma separated) [{0}]" -f $default)
-    if ([string]::IsNullOrWhiteSpace($raw)) { return @($Current) }
-    $map = @{ sun = 'Sunday'; mon = 'Monday'; tue = 'Tuesday'; wed = 'Wednesday'; thu = 'Thursday'; fri = 'Friday'; sat = 'Saturday' }
-    $out = @()
-    foreach ($part in ($raw -split ',')) {
-        $t = $part.Trim().ToLower()
-        if ($t.Length -ge 3 -and $map.ContainsKey($t.Substring(0, 3))) { $out += $map[$t.Substring(0, 3)] }
-        elseif ($t.Length -gt 0) { Write-Host ("  ignoring '{0}'" -f $part.Trim()) -ForegroundColor Red }
+    $map = @{}
+    foreach ($name in [Enum]::GetNames([DayOfWeek])) {
+        $map[$name] = $name
+        $map[$name.Substring(0, 3)] = $name
     }
-    if ($out.Count -eq 0) { return @($Current) }
-    return @($out | Select-Object -Unique)
+    while ($true) {
+        $raw = Read-Host ("  Nights (comma separated) [{0}]" -f $default)
+        if ([string]::IsNullOrWhiteSpace($raw)) { return $Current }
+        $out = @()
+        foreach ($part in ($raw -split ',')) {
+            $name = $map[$part.Trim()]
+            if (-not $name) {
+                Write-Host ("  Invalid day '{0}'. Use e.g. Sun,Monday." -f $part.Trim()) -ForegroundColor Red
+                $out = @()
+                break
+            }
+            if ($out -notcontains $name) { $out += $name }
+        }
+        if ($out.Count) { return $out }
+    }
 }
 
 function Read-Value {
@@ -82,12 +160,12 @@ function Read-Value {
         $v = Read-Host ("  {0} [{1}]" -f $Label, $shown)
         if ([string]::IsNullOrWhiteSpace($v)) { return $Current }
         $v = $v.Trim()
-        if ($Pattern -and $v -notmatch $Pattern) {
-            Write-Host ("    expected {0}, e.g. {1}" -f $Label, $Example) -ForegroundColor Red
-            continue
+        if (-not $Pattern -or $v -match $Pattern) {
+            if (-not $Convert) { return $v }
+            $converted = & $Convert $v
+            if ($null -ne $converted) { return $converted }
         }
-        if ($Convert) { return (& $Convert $v) }
-        return $v
+        Write-Host ("    expected {0}, e.g. {1}" -f $Label, $Example) -ForegroundColor Red
     }
 }
 
@@ -104,13 +182,13 @@ function Invoke-Settings {
     Write-Host ''
 
     $new = [ordered]@{
-        DisableTime      = Read-Value 'Disconnect time (HH:mm)' $c.DisableTime '^([01]?\d|2[0-3]):[0-5]\d$' '23:58'
-        NotifyTime       = Read-Value 'Reminder time (HH:mm)' $c.NotifyTime '^([01]?\d|2[0-3]):[0-5]\d$' '23:53'
-        Days             = Read-Days $c.Days
+        DisableTime      = Read-Value 'Disconnect time (H:mm or HH:mm)' $c.DisableTime $null '23:58' { param($v) ConvertTo-GuardTime $v }
+        NotifyTime       = Read-Value 'Reminder time (H:mm or HH:mm)' $c.NotifyTime $null '23:53' { param($v) ConvertTo-GuardTime $v }
+        Days             = @(Read-Days $c.Days)
         MatchDescription = Read-Value 'GPU name substring' $c.MatchDescription $null '4070 SUPER'
         MatchVendorId    = Read-Value 'PCI vendor id (no VEN_)' $c.MatchVendorId '^[0-9A-Fa-f]{4}$' '10DE'
         MatchDeviceId    = Read-Value 'PCI device id' $c.MatchDeviceId '^DEV_[0-9A-Fa-f]{4}$' 'DEV_2783'
-        NotifySeconds    = Read-Value 'Reminder seconds' $c.NotifySeconds '^\d+$' '5' { param($v) [int]$v }
+        NotifySeconds    = Read-Value 'Reminder seconds (1-60)' $c.NotifySeconds '^([1-9]|[1-5][0-9]|60)$' '5' { param($v) [int]$v }
         NotifySound      = Read-Value 'Reminder sound (yes/no)' $c.NotifySound '^(yes|no|y|n)$' 'yes' { param($v) $v -match '^(yes|y)$' }
         MaxLogBytes      = $c.MaxLogBytes
         KeepLogLines     = $c.KeepLogLines
@@ -148,6 +226,9 @@ function Invoke-Settings {
     }
 }
 
+# Dot-sourcing exposes the pure state helpers to isolated tests without opening the menu.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
 while ($true) {
     Clear-Host
     Write-Host ''
@@ -169,15 +250,15 @@ while ($true) {
 
     switch ($choice.Trim()) {
         '1' {
-            $null = Invoke-Guard 'Pause'
-            $c = Get-GuardConfig -Path $configPath -Quiet
-            Write-Host ''
-            Write-Host ('  Done: tonight will be skipped. The {0} reminder is skipped too.' -f $c.NotifyTime) -ForegroundColor Green
+            $code = Invoke-Guard 'Pause'
+            if ($code -eq 0) { Write-Host '  Tonight: reminder and disconnect paused.' -ForegroundColor Green }
+            elseif ($code -eq 3) { Write-Host '  Already paused for tonight.' -ForegroundColor Yellow }
+            else { Write-Host "  Pause failed (exit $code). Check the log." -ForegroundColor Red }
         }
         '2' {
-            $null = Invoke-Guard 'Unpause'
-            Write-Host ''
-            Write-Host '  Done: tonight runs as scheduled again.' -ForegroundColor Green
+            $code = Invoke-Guard 'Unpause'
+            if ($code -eq 0) { Write-Host '  Pause cleared. Existing schedule settings still apply.' -ForegroundColor Green }
+            else { Write-Host "  Could not clear pause (exit $code). Check the log." -ForegroundColor Red }
         }
         '3' {
             Write-Host ''

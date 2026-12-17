@@ -16,9 +16,8 @@
                               -> bottom-right reminder window with a sound
 
     Times, nights and the device match come from eGPU-Guard.config.psd1 (or the parameters
-    below, which win). Task names carry the time they fire, and re-running this installer
-    removes any eGPU-Guard-* task that is no longer part of the schedule - so retiming can
-    never leave an old task behind to fire twice.
+    below, which win). Retiming keeps the old tasks until all four replacements are verified.
+    Re-installing preserves the Off switch. Use -Action On to resume a disabled schedule.
 
     Usage
       .\install-eGPU-Guard.ps1                    # notify + disable + boot-enable + watcher
@@ -42,7 +41,7 @@ param(
     [string]$NotifyTime = '23:53',
     [string]$DisableTime = '23:58',
     # Sunday..Thursday -> the five nights that precede a power cut
-    [System.DayOfWeek[]]$Days = @('Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday')
+    [string[]]$Days = @('Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -66,20 +65,28 @@ if (-not $PSBoundParameters.ContainsKey('NotifyTime')) { $NotifyTime = $config.N
 if (-not $PSBoundParameters.ContainsKey('DisableTime')) { $DisableTime = $config.DisableTime }
 if (-not $PSBoundParameters.ContainsKey('Days')) { $Days = @($config.Days) }
 
-# Say what is wrong instead of letting Register-ScheduledTask throw something unreadable about a
-# trigger it cannot build.
-foreach ($pair in @(@('NotifyTime', $NotifyTime), @('DisableTime', $DisableTime))) {
-    if ([string]$pair[1] -notmatch '^([01]?\d|2[0-3]):[0-5]\d$') {
-        Write-Host ("{0} must look like HH:mm (24-hour), got '{1}'" -f $pair[0], $pair[1]) -ForegroundColor Red
+# Validate the effective schedule, including any command-line overrides, before writing tasks.
+$NotifyTime = ConvertTo-GuardTime -Value $NotifyTime
+$DisableTime = ConvertTo-GuardTime -Value $DisableTime
+if (-not $NotifyTime -or -not $DisableTime -or $NotifyTime -ge $DisableTime) {
+    Write-Host 'Use 24-hour HH:mm times with NotifyTime earlier than DisableTime.' -ForegroundColor Red
+    exit 1
+}
+$validDays = [Enum]::GetNames([System.DayOfWeek])
+$canonicalDays = @()
+foreach ($d in $Days) {
+    if ($validDays -notcontains $d) {
+        Write-Host ("Invalid day '{0}'. Use full English names such as Monday." -f $d) -ForegroundColor Red
         exit 1
     }
+    if ($canonicalDays -notcontains $d) { $canonicalDays += ([System.DayOfWeek]$d).ToString() }
 }
-foreach ($d in @($Days)) {
-    if (@('Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday') -notcontains [string]$d) {
-        Write-Host ("Days contains '{0}' - use English day names, e.g. Monday" -f $d) -ForegroundColor Red
-        exit 1
-    }
+if (-not $canonicalDays.Count) {
+    Write-Host 'Days must contain at least one day.' -ForegroundColor Red
+    exit 1
 }
+$Days = $canonicalDays
+$dayList = $Days -join ','
 
 function Test-Admin {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -105,12 +112,11 @@ if (-not (Test-Admin)) {
     Write-Host 'Right-click Start -> Terminal (Admin) / Windows PowerShell (Admin), then re-run this file.'
     exit 1
 }
-foreach ($f in @($guardScript, $notifyScript, $watchScript)) {
-    if (-not (Test-Path $f)) { Write-Host "missing script: $f" -ForegroundColor Red; exit 1 }
+foreach ($f in @($guardScript, $notifyScript, $watchScript, (Join-Path $here 'eGPU-Devices.ps1'))) {
+    if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { Write-Host "missing script: $f" -ForegroundColor Red; exit 1 }
 }
 
 $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$script:FailedTasks = @()
 
 # ---------------------------------------------------------------- principal ---
 $systemPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
@@ -182,8 +188,9 @@ $notifyAction = New-ScheduledTaskAction -Execute $psExe `
 # The window ends by itself on the next boot, and `-Action Resume` closes it early.
 # No -Toast here: this task runs as SYSTEM in session 0, where a toast cannot be shown, so it
 # would only add an expected E_ACCESSDENIED line to the log.
-$disableAction = New-GuardAction @('-Action', 'Disable', '-Force', '-StayDown')
-$enableAction = New-GuardAction @('-Action', 'Enable')
+$disableAction = New-GuardAction @('-Action', 'Disable', '-Force', '-StayDown',
+    '-ScheduledTime', $DisableTime, '-ScheduledDays', $dayList)
+$enableAction = New-GuardAction @('-Action', 'Enable', '-Automatic')
 # The watcher task is always registered (it is what makes the GPU come up during boot).
 #
 # -StopWhenRunning makes it a boot-time helper rather than a permanent resident: it exits as
@@ -196,32 +203,30 @@ $watchArgs = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"
 if ($NoWatcherProcess) { $watchArgs += ' -Once' } else { $watchArgs += ' -StopWhenRunning' }
 $watchAction = New-ScheduledTaskAction -Execute $psExe -Argument $watchArgs
 
-function Register-GuardTask {
-    # Registers one task and verifies it really exists afterwards, so a half-finished
-    # install cannot silently pass (that happened once: only the first task survived).
-    param(
-        [Parameter(Mandatory)][string]$TaskName,
-        [Parameter(Mandatory)]$Action,
-        [Parameter(Mandatory)]$Trigger,
-        [Parameter(Mandatory)]$Principal,
-        [Parameter(Mandatory)]$Settings,
-        [string]$Description = ''
-    )
-    try {
-        $created = Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger `
-            -Principal $Principal -Settings $Settings -Description $Description -Force -ErrorAction Stop
-        $check = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-        Write-Host ("  OK   {0} ({1})" -f $check.TaskName, $check.State) -ForegroundColor Green
-        return $created
-    } catch {
-        Write-Host ("  FAIL {0}: {1}" -f $TaskName, $_.Exception.Message) -ForegroundColor Red
-        $script:FailedTasks += $TaskName
-        return $null
+# Restrict ownership to this installation's exact root tasks. A matching prefix alone
+# does not identify a task, and another installation may use the same task names.
+function Get-GuardTaskRole {
+    param($Task)
+    if ($Task.TaskPath -ne '\' -or @($Task.Actions).Count -ne 1) { return }
+    if ($Task.TaskName -notmatch '^eGPU-Guard-(Watch|Boot-Enable|[0-9]{3,4}-(?:Disable|Notify))$') { return }
+    $role = $Matches[1] -replace '^[0-9]+-', ''
+    $file = switch ($role) {
+        'Watch'  { $watchScript }
+        'Notify' { $notifyScript }
+        default  { $guardScript }
     }
+    $action = $Task.Actions[0]
+    if ($action.Execute -ne $psExe) { return }
+    $pathPattern = [regex]::Escape($file)
+    if ($action.Arguments -notmatch "(?:^|\s)-File\s+(?:`"$pathPattern`"|$pathPattern)(?:\s|$)") { return }
+    if ($role -eq 'Disable' -and $action.Arguments -notmatch '\s-Action\s+Disable(?:\s|$)') { return }
+    if ($role -eq 'Boot-Enable' -and $action.Arguments -notmatch '\s-Action\s+Enable(?:\s|$)') { return }
+    return $role
 }
 
 # ------------------------------------------------------------------ settings ---
-$settDisable = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable `
+# A missed disconnect must never be replayed on the next morning's boot or resume.
+$settDisable = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
 $settEnable = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
@@ -232,59 +237,86 @@ $settWatch = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew `
     -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 
 # ------------------------------------------------------------------- register ---
-$result = @()
-
-# Task names carry the actual time, so a schedule that no longer matches its name cannot go
-# unnoticed (an "-2355-Disable" task firing at 23:58 is a trap for whoever reads the task list
-# next). The flip side is that changing the time creates NEW names, so anything left over from
-# the previous run has to be removed - otherwise both the old and the new task fire, and the
-# nightly disconnect runs twice.
-$stamp = { param($t) ($t -replace '[:.]', '') }
-$disableName = '{0}-{1}-Disable' -f $prefix, (& $stamp $DisableTime)
-$notifyName = '{0}-{1}-Notify' -f $prefix, (& $stamp $NotifyTime)
-$keepNames = @("$prefix-Watch", "$prefix-Boot-Enable", $disableName, $notifyName)
-
-Write-Host 'Registering scheduled tasks:'
-
-# Registered first on purpose: this is the piece that gets the GPU up during boot.
-$result += Register-GuardTask -TaskName "$prefix-Watch" -Action $watchAction `
-    -Trigger @($watchBootTrigger, $watchLogonTrigger) -Principal $systemPrincipal -Settings $settWatch `
-    -Description 'Resident watcher: enable the eGPU as soon as it appears (runs from startup)'
-
-$result += Register-GuardTask -TaskName "$prefix-Boot-Enable" -Action $enableAction `
-    -Trigger @($bootTrigger, $logonTrigger) -Principal $systemPrincipal -Settings $settEnable `
-    -Description 'At startup/logon: if the eGPU is present but disabled/not started, enable it'
-
-$result += Register-GuardTask -TaskName $disableName -Action $disableAction `
-    -Trigger $disableTrigger -Principal $systemPrincipal -Settings $settDisable `
-    -Description "Stop $($config.MatchDescription) at $DisableTime (Sun-Thu) ahead of the dorm power cut"
-
-$result += Register-GuardTask -TaskName $notifyName -Action $notifyAction `
-    -Trigger $notifyTrigger -Principal $userPrincipal -Settings $settNotify `
-    -Description "Reminder 5 minutes before the nightly eGPU disconnect at $DisableTime"
-
-# Only after everything above registered: remove tasks this kit owns that are no longer part of
-# the schedule (typically a time change). Doing it afterwards means a failed registration can
-# never leave the machine with no working task at all.
-$stale = @(Get-ScheduledTask -TaskName "$prefix*" -ErrorAction SilentlyContinue |
-    Where-Object { $keepNames -notcontains $_.TaskName })
-foreach ($t in $stale) {
-    try {
-        Unregister-ScheduledTask -TaskName $t.TaskName -Confirm:$false -ErrorAction Stop
-        Write-Host ("  DEL  {0} (no longer part of the schedule)" -f $t.TaskName) -ForegroundColor Yellow
-    } catch {
-        Write-Host ("  WARN could not remove stale task {0}: {1}" -f $t.TaskName, $_.Exception.Message) -ForegroundColor Yellow
+$disableName = "$prefix-$($DisableTime.Replace(':', ''))-Disable"
+$notifyName = "$prefix-$($NotifyTime.Replace(':', ''))-Notify"
+$plan = [ordered]@{
+    Watch = @{
+        TaskName = "$prefix-Watch"; Action = $watchAction; Settings = $settWatch
+        Trigger = @($watchBootTrigger, $watchLogonTrigger); Principal = $systemPrincipal
+        Description = 'At startup/logon: watch for the eGPU and enable it unless deliberately stopped'
+    }
+    'Boot-Enable' = @{
+        TaskName = "$prefix-Boot-Enable"; Action = $enableAction; Settings = $settEnable
+        Trigger = @($bootTrigger, $logonTrigger); Principal = $systemPrincipal
+        Description = 'Startup/logon fallback: enable the eGPU unless deliberately stopped this boot'
+    }
+    Disable = @{
+        TaskName = $disableName; Action = $disableAction; Settings = $settDisable
+        Trigger = $disableTrigger; Principal = $systemPrincipal
+        Description = "Stop $($config.MatchDescription) at $DisableTime ($dayList). Skip missed runs."
+    }
+    Notify = @{
+        TaskName = $notifyName; Action = $notifyAction; Settings = $settNotify
+        Trigger = $notifyTrigger; Principal = $userPrincipal
+        Description = "At $NotifyTime ($dayList), remind the user of the $DisableTime eGPU disconnect"
     }
 }
-
-Write-Host ''
-Show-Registered
-Write-Host ''
-if ($FailedTasks.Count -gt 0) {
-    Write-Host ("{0} task(s) FAILED to register: {1}" -f $FailedTasks.Count, ($FailedTasks -join ', ')) -ForegroundColor Red
-    Write-Host 'Re-run this installer from an elevated shell; nothing else in the kit was affected.'
+$keepNames = @($plan.Values | ForEach-Object { $_.TaskName })
+$backup = @{}
+$disabledRoles = @()
+$touched = @()
+try {
+    # Export before the first write. Replacing an existing task by name also needs rollback.
+    foreach ($task in (Get-ScheduledTask -TaskPath '\' -ErrorAction Stop)) {
+        $name = $task.TaskName
+        $role = Get-GuardTaskRole $task
+        if (-not $role) {
+            if ($keepNames -contains $name) { throw "Task name already in use by another installation: $name" }
+            continue
+        }
+        $xml = Export-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($xml)) { throw "Cannot back up $name" }
+        $backup[$name] = $xml
+        if ($task.State -eq 'Disabled') { $disabledRoles += $role }
+    }
+    $wasOff = $backup.Count -gt 0 -and $disabledRoles.Count -eq $backup.Count
+    foreach ($role in $plan.Keys) {
+        $spec = $plan[$role]
+        $name = $spec.TaskName
+        # Register disabled from the outset, even if the new time changes the task name.
+        $enabled = -not ($wasOff -or $disabledRoles -contains $role)
+        $spec.Settings.Enabled = $enabled
+        $touched += $name
+        $null = Register-ScheduledTask @spec -TaskPath '\' -Force -ErrorAction Stop
+        $check = Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction Stop
+        if (-not $check -or $check.Actions[0].Arguments -ne $spec.Action.Arguments -or
+            ($check.State -eq 'Disabled') -eq $enabled) { throw "Could not verify $name" }
+        Write-Host ("  OK   {0} ({1})" -f $name, $check.State) -ForegroundColor Green
+    }
+    # A failure during cleanup also rolls back any old tasks already removed.
+    foreach ($name in $backup.Keys) {
+        if ($keepNames -contains $name) { continue }
+        $touched += $name
+        Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false -ErrorAction Stop
+        Write-Host "  DEL  $name" -ForegroundColor Yellow
+    }
+} catch {
+    Write-Host "Installation failed: $($_.Exception.Message)" -ForegroundColor Red
+    [array]::Reverse($touched)
+    foreach ($name in $touched) {
+        try {
+            if ($backup.ContainsKey($name)) {
+                $null = Register-ScheduledTask -TaskPath '\' -TaskName $name -Xml $backup[$name] -Force -ErrorAction Stop
+            } elseif (Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue) {
+                Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false -ErrorAction Stop
+            }
+        } catch {
+            Write-Host "Rollback failed for $name - check Task Scheduler: $($_.Exception.Message)" -ForegroundColor Red
+        }
+    }
     exit 1
 }
+if ($wasOff) { Write-Host 'Schedule remains OFF. Use -Action On to resume.' -ForegroundColor Yellow }
 Write-Host 'All requested tasks registered.' -ForegroundColor Green
 Write-Host ''
 Write-Host 'Next steps:'

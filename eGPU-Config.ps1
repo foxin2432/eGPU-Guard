@@ -43,50 +43,85 @@ function Get-GuardConfigDefaults {
     }
 }
 
-function Test-GuardConfig {
-    # Returns a list of human-readable problems. Empty means the config is usable.
+function ConvertTo-GuardTime {
+    param($Value)
+    if ($Value -is [string] -and $Value -match '\A(?:[01]?[0-9]|2[0-3]):[0-5][0-9]\z') {
+        return $Value.PadLeft(5, '0')
+    }
+    return $null
+}
+
+function Resolve-GuardConfig {
+    # Validation, loading and saving share one set of rules. Never mutate the caller's values.
     param([Parameter(Mandatory)]$Config)
-
+    $defaults = Get-GuardConfigDefaults
+    $fixed = [ordered]@{}
     $problems = @()
-    foreach ($key in @('DisableTime', 'NotifyTime')) {
-        $v = [string]$Config[$key]
-        if ($v -notmatch '^([01]?\d|2[0-3]):[0-5]\d$') {
-            $problems += "$key must look like HH:mm (24-hour), got '$v'"
+    foreach ($key in $defaults.Keys) {
+        $value = $Config[$key]
+        $errorText = $null
+        switch ($key) {
+            { $_ -in 'DisableTime', 'NotifyTime' } {
+                $value = ConvertTo-GuardTime $value
+                if (-not $value) { $errorText = 'must be H:mm or HH:mm (24-hour)' }
+            }
+            'Days' {
+                $days = @()
+                foreach ($day in @($value)) {
+                    if ($day -isnot [string] -or [Enum]::GetNames([DayOfWeek]) -notcontains $day) {
+                        $errorText = "contains '$day' (use full English day names)"
+                        break
+                    }
+                    $name = ([DayOfWeek]$day).ToString()
+                    if ($days -notcontains $name) { $days += $name }
+                }
+                if (-not $errorText -and -not $days.Count) { $errorText = 'must list at least one night' }
+                $value = $days
+            }
+            'MatchDescription' {
+                if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value) -or $value -match '["\x00-\x1F]') {
+                    $errorText = 'must be nonempty text without double quotes or control characters'
+                }
+            }
+            'MatchVendorId' {
+                if ($value -isnot [string] -or $value -notmatch '\A[0-9A-F]{4}\z') { $errorText = 'must be four hex digits, e.g. 10DE' }
+            }
+            'MatchDeviceId' {
+                if ($value -isnot [string] -or $value -notmatch '\ADEV_[0-9A-F]{4}\z') { $errorText = 'must look like DEV_2783' }
+            }
+            'NotifySound' {
+                if ($value -isnot [bool]) { $errorText = 'must be $true or $false' }
+            }
+            { $_ -in 'NotifySeconds', 'MaxLogBytes', 'KeepLogLines' } {
+                $min = if ($key -eq 'MaxLogBytes') { 0 } else { 1 }
+                $max = if ($key -eq 'NotifySeconds') { 60 } else { [int]::MaxValue }
+                $n = 0
+                if ($value -is [array] -or [string]$value -notmatch '\A[0-9]+\z' -or
+                    -not [int]::TryParse([string]$value, [ref]$n) -or $n -lt $min -or $n -gt $max) {
+                    $errorText = "must be an integer between $min and $max"
+                }
+                $value = $n
+            }
         }
-    }
-    if ($problems.Count -eq 0) {
-        # A reminder at or after the disconnect would announce something that already happened.
-        $n = [datetime]::ParseExact([string]$Config.NotifyTime, 'HH:mm', $null)
-        $d = [datetime]::ParseExact([string]$Config.DisableTime, 'HH:mm', $null)
-        if ($n -ge $d) { $problems += "NotifyTime ($($Config.NotifyTime)) must be earlier than DisableTime ($($Config.DisableTime))" }
-    }
-
-    $validDays = @('Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday')
-    $days = @($Config.Days)
-    if ($days.Count -eq 0) {
-        $problems += 'Days must list at least one night'
-    } else {
-        foreach ($d in $days) {
-            if ($validDays -notcontains [string]$d) { $problems += "Days contains '$d' (use English day names, e.g. Monday)" }
+        if ($errorText) {
+            $problems += "$key $errorText"
+            $value = $defaults[$key]
         }
+        $fixed[$key] = $value
     }
+    # Recheck the pair AFTER per-field fallback. A default reminder can be too late
+    # for a custom disconnect. In that case restore both times as a valid pair.
+    if ([string]::CompareOrdinal($fixed.NotifyTime, $fixed.DisableTime) -ge 0) {
+        $problems += "NotifyTime ($($fixed.NotifyTime)) must be earlier than DisableTime ($($fixed.DisableTime))"
+        $fixed.NotifyTime = $defaults.NotifyTime
+        $fixed.DisableTime = $defaults.DisableTime
+    }
+    return [pscustomobject]@{ Config = $fixed; Problems = $problems }
+}
 
-    if ([string]::IsNullOrWhiteSpace([string]$Config.MatchDescription)) {
-        $problems += 'MatchDescription must not be empty'
-    }
-    if ([string]$Config.MatchVendorId -notmatch '^[0-9A-Fa-f]{4}$') {
-        $problems += "MatchVendorId must be the 4-hex vendor id, e.g. 10DE (NVIDIA) or 1002 (AMD), got '$($Config.MatchVendorId)'"
-    }
-    if ([string]$Config.MatchDeviceId -notmatch '^DEV_[0-9A-Fa-f]{4}$') {
-        $problems += "MatchDeviceId must look like DEV_2783, got '$($Config.MatchDeviceId)'"
-    }
-    if ([int]$Config.NotifySeconds -lt 1 -or [int]$Config.NotifySeconds -gt 60) {
-        $problems += 'NotifySeconds must be between 1 and 60'
-    }
-    if ([int]$Config.MaxLogBytes -lt 0) { $problems += 'MaxLogBytes must be 0 or more (0 disables trimming)' }
-    if ([int]$Config.KeepLogLines -lt 1) { $problems += 'KeepLogLines must be at least 1' }
-
-    return $problems
+function Test-GuardConfig {
+    param([Parameter(Mandatory)]$Config)
+    (Resolve-GuardConfig -Config $Config).Problems
 }
 
 function Get-GuardConfig {
@@ -118,25 +153,11 @@ function Get-GuardConfig {
         $config[$k] = $loaded[$k]
     }
 
-    $problems = @(Test-GuardConfig -Config $config)
-    if ($problems.Count -gt 0) {
-        # Revert only the keys that are wrong, keep everything the user got right.
-        if (-not $Quiet) {
-            foreach ($p in $problems) { Write-Warning "$Path : $p - using the built-in value" }
-        }
-        foreach ($key in @('DisableTime', 'NotifyTime')) {
-            if (([string]$config[$key]) -notmatch '^([01]?\d|2[0-3]):[0-5]\d$') { $config[$key] = $defaults[$key] }
-        }
-        if (@($config.Days).Count -eq 0) { $config.Days = $defaults.Days }
-        if ([string]::IsNullOrWhiteSpace([string]$config.MatchDescription)) { $config.MatchDescription = $defaults.MatchDescription }
-        if ([string]$config.MatchVendorId -notmatch '^[0-9A-Fa-f]{4}$') { $config.MatchVendorId = $defaults.MatchVendorId }
-        if ([string]$config.MatchDeviceId -notmatch '^DEV_[0-9A-Fa-f]{4}$') { $config.MatchDeviceId = $defaults.MatchDeviceId }
-        if ([int]$config.NotifySeconds -lt 1 -or [int]$config.NotifySeconds -gt 60) { $config.NotifySeconds = $defaults.NotifySeconds }
-        if ([int]$config.MaxLogBytes -lt 0) { $config.MaxLogBytes = $defaults.MaxLogBytes }
-        if ([int]$config.KeepLogLines -lt 1) { $config.KeepLogLines = $defaults.KeepLogLines }
+    $result = Resolve-GuardConfig -Config $config
+    if (-not $Quiet) {
+        foreach ($p in $result.Problems) { Write-Warning "$Path : $p - using built-in defaults for affected settings" }
     }
-
-    return $config
+    return $result.Config
 }
 
 function ConvertTo-GuardConfigText {
@@ -144,6 +165,9 @@ function ConvertTo-GuardConfigText {
     # edited by a human, so it keeps its comments, its alignment and its layout on every save.
     param([Parameter(Mandatory)]$Config)
 
+    $result = Resolve-GuardConfig -Config $Config
+    if ($result.Problems.Count) { throw ($result.Problems -join '; ') }
+    $Config = $result.Config
     $q = { param($s) "'" + ([string]$s -replace "'", "''") + "'" }
     $days = (@($Config.Days) | ForEach-Object { & $q $_ }) -join ', '
     $sound = if ([bool]$Config.NotifySound) { '$true' } else { '$false' }

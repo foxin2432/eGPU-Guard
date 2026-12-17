@@ -67,9 +67,9 @@ as `SYSTEM`, and Windows refuses to register a `SYSTEM` principal without admini
 
 ## Settings
 
-Everything tunable lives in one file, `eGPU-Guard.config.psd1`, and the scripts read it at
-runtime. There is no second copy of these values in the code, so the installed schedule cannot
-disagree with what a script thinks the schedule is.
+Edit `eGPU-Guard.config.psd1` to change settings. Re-run the elevated installer after an
+upgrade or a schedule change. Task Scheduler keeps the installed times and days until you
+apply the changes. The menu compares them with the file and marks any visible differences.
 
 ```powershell
 @{
@@ -95,14 +95,12 @@ Two ways to change it:
   values, validates what you type, writes the file, and offers to re-register the tasks for you
   (one admin prompt).
 
-Validation is not cosmetic: a time is checked for `HH:mm` format, the reminder must be earlier
-than the disconnect, day names must be English, and the device ids must look like hex. Anything
-invalid is reported and the previous value is kept — a typo can never silently take the schedule
-down. A missing or unreadable file falls back to the built-in defaults.
+Times accept `H:mm` or `HH:mm` and are stored as `HH:mm`. The reminder must precede the
+stop on the same day. Use full English weekday names. Invalid fields fall back to defaults
+when loading. If the times still conflict, both revert to the default pair.
 
-Task names carry the time they fire (`eGPU-Guard-2358-Disable`), and re-running the installer
-removes any `eGPU-Guard-*` task that is no longer part of the schedule. Retiming therefore cannot
-leave the old task behind to fire as well.
+The installer backs up this installation's tasks and checks the new registrations before
+removing old times. It preserves disabled tasks and attempts to restore the old plan on failure.
 
 ## Usage
 
@@ -164,10 +162,8 @@ and skips only on a match, deleting the marker when it is from another day. A on
 therefore cannot quietly turn into a permanent one — the failure mode that would matter most
 here, because the machine would simply stop disconnecting and nothing would say so.
 
-A manual `-Action Disable` is **not** blocked by a pause: it is an explicit request. Only the
-scheduled run honours it, and `-StayDown` (passed by the nightly task and by nothing else) is
-what tells the two apart. The reminder is skipped as well — announcing a disconnect that
-is not going to happen is exactly the contradiction the reminder check exists to prevent.
+A pause skips the scheduled reminder and disconnect. Manual `-Action Disable` remains
+available, including when you specify `-StayDown`.
 
 `Off` disables the tasks instead of unregistering them, so every trigger and argument survives
 and `On` restores the schedule exactly as it was.
@@ -234,7 +230,7 @@ break the job. `-MaxLogBytes 0` disables trimming.
 
 ## How it works
 
-Six scripts, one settings file, four tasks.
+The four tasks share the following scripts and settings.
 
 | Script | Role |
 |---|---|
@@ -243,6 +239,7 @@ Six scripts, one settings file, four tasks.
 | `eGPU-Notify.ps1` | The reminder window. |
 | `eGPU-Switch.ps1` / `.cmd` | Optional menu: skip / off / on / status, and the settings editor. |
 | `eGPU-Config.ps1` | Loads, validates and saves `eGPU-Guard.config.psd1`. |
+| `eGPU-Devices.ps1` | Matches PCI nodes and reads current display adapter states. |
 | `eGPU-Guard.config.psd1` | The settings: times, nights, device match, log limits. |
 
 | Task | Trigger | Principal |
@@ -252,8 +249,9 @@ Six scripts, one settings file, four tasks.
 | `eGPU-Guard-Boot-Enable` | At boot +2 min, at logon +2 min | `SYSTEM` |
 | `eGPU-Guard-Watch` | At boot +3 s, at logon +3 s; exits once the GPU is up | `SYSTEM` |
 
-Task names carry the time they fire, and the installer removes any `eGPU-Guard-*` task that is
-no longer part of the schedule — so retiming can never leave the old task behind to fire twice.
+The nightly task skips missed starts. It checks the installed weekday and runs only during
+the first 90 seconds from the scheduled time, ending at midnight at the latest. It also
+requires a second active adapter, even with `-Force`. Manual stops have no time limit.
 
 `Boot-Enable` sits two minutes back on purpose: the watcher owns the job from boot+3 s, so the
 fallback must not compete with it. It only matters if the watcher never started at all.
@@ -273,15 +271,14 @@ the node alone.
 **A deliberate stop is not the same as a fault.** The nightly disable and the watcher have
 opposite goals — one stops the GPU, the other exists to start it. Without coordination the
 watcher undoes the disconnect within seconds. `-StayDown` writes a marker recording the boot
-time it was created in, so it expires by itself on the next boot and a manual disable still
-gets recovered automatically.
+time it was created in. The watcher and `Boot-Enable -Automatic` respect the marker even on a
+new login. Reboot, or use `-Action Resume` or manual `-Action Enable` to restore the device.
 
 **Opting out is a date, not a switch you must remember to undo.** `-Action Pause` writes today's
 date, and the nightly run skips only on an exact match, deleting the marker when it is from
 another day — so one skipped night cannot quietly become a permanent one. A manual `Disable` is
-never blocked by it: `-StayDown`, which only the nightly task passes, is what separates "the
-schedule" from "an explicit request". `Off` disables the tasks rather than unregistering them,
-so `On` restores the schedule exactly.
+never blocked by it. Scheduled runs carry `-ScheduledTime` and `-ScheduledDays`.
+`Off` disables the tasks and `On` restores the schedule.
 
 **Retries escalate: 5, 10, 20, 30, 60 s.** Not one flat 10-minute nap. A single failed attempt
 used to cost 600 s of sleeping while the GPU had long since become usable, which is what made
@@ -358,15 +355,13 @@ Make sure the dock's PSU switch is left **on**. This is a hardware constraint, n
 one — see the next section. Then check the log for the last `state ->` line.
 
 **The nightly disconnect does not happen.**
-Check that the task arguments end with `-Force -StayDown`. Without `-Force` the preflight sees
-the monitor attached to the GPU and refuses (exit 5) — silently, from the scheduler's point of
-view.
+Check the task arguments for `-Force -StayDown -ScheduledTime` and `-ScheduledDays`.
+Exit 5 means the preflight refused the stop. Confirm that Windows shows both the eGPU and
+another active display adapter.
 
-If the log says `device is not started (status=Disconnected) - nothing to disable` while the GPU
-is clearly running, look for a `nodes=2 … ignored=1` line next to it: the same card enumerated
-twice, and the tool used to pick the leftover node. The duplicate carries a zero subsystem id
-(`SUBSYS_00000000`) and `configFlags=0x20`. Current versions rank the nodes and ignore it; if you
-are on an older one, update. Nothing needs cleaning up — the leftover is harmless once ignored.
+For multiple matches, look for `nodes=2 using=... status=...` in the log. The guard and
+watcher prefer live status over registry flags. `0x20` means `CONFIGFLAG_REINSTALL`.
+Neither it nor `SUBSYS_00000000` proves that a node is a duplicate.
 
 **The GPU disappears from Device Manager entirely.**
 A `remove-device` was issued while the tunnel was not up. Power-cycle the dock (PSU off for at
@@ -467,8 +462,8 @@ cd eGPU-Guard
 
 ## 设置
 
-所有可调项都在 `eGPU-Guard.config.psd1` 一个文件里，各脚本运行时读取它。代码里不再保留第二
-份同样的数值，所以"实际注册的计划"和"脚本以为的计划"不可能对不上。
+可调项保存在 `eGPU-Guard.config.psd1`。升级脚本或更改时间、星期后，请用管理员权限重新运行安装脚本。
+在重新注册前，Windows 继续使用原计划。菜单会核对可见的任务，标出尚未应用的差异。
 
 ```powershell
 @{
@@ -493,12 +488,11 @@ cd eGPU-Guard
 * **用菜单**：双击 `eGPU-Switch.cmd`，选 `7  设置`。它会显示当前值、检查你输入的内容、写回
   文件，并询问是否顺手重新注册任务（会弹一次管理员授权）。
 
-校验不是装样子：时间必须是 `HH:mm` 格式、提醒必须早于断开、星期必须用英文名、设备 ID 必须
-是十六进制形式。不合法的地方会报出来并保留原值——**打错一个字不可能悄悄让计划失效**。文件
-缺失或读不出来时回落到内置默认值。
+时间可输入 `8:05` 或 `08:05`，保存时统一为 `08:05`。提醒必须早于同一天的断开时间。
+星期使用完整英文名。加载时无效字段会回退到默认值。若两个时间仍冲突，就同时恢复默认时间。
 
-任务名里带的就是触发时间（`eGPU-Guard-2358-Disable`），重跑安装脚本会删掉不再属于当前计划
-的 `eGPU-Guard-*` 任务，所以改时间不会把旧任务留下来重复执行。
+安装器先备份本目录的任务，注册并核对新任务后再清理旧时间。重新注册会保留原来的停用状态。
+注册或清理失败时会尝试恢复原计划，无法恢复的任务会单独报错。
 
 ## 用法
 
@@ -547,9 +541,7 @@ cd eGPU-Guard
 日期不符就顺手删掉标记。所以"跳过一晚"不可能悄悄变成"永久不执行"——这恰恰是这里最要命的
 失败模式，因为机器会从此不再断开，而且没有任何提示。
 
-手动 `-Action Disable` **不受暂停影响**：那是明确的指令。只有定时任务会尊重暂停，而区分二者
-靠的是 `-StayDown`（只有夜间任务会传它）。提醒也会一并跳过——提醒一件不会发生的事，
-正是前面专门修掉的那种自相矛盾。
+手动 `-Action Disable` **不受暂停影响**。暂停期间，当晚的定时提醒和断开都会跳过。
 
 `Off` 是**禁用**任务而不是删除任务，所以所有触发器和参数都还在，`On` 能原样恢复。
 
@@ -610,7 +602,7 @@ cd eGPU-Guard
 
 ## 工作原理
 
-六个脚本、一个设置文件、四个任务。
+四个任务共用下列脚本和设置。
 
 | 脚本 | 职责 |
 |---|---|
@@ -619,6 +611,7 @@ cd eGPU-Guard
 | `eGPU-Notify.ps1` | 提醒窗口（含提示音） |
 | `eGPU-Switch.ps1` / `.cmd` | 可选菜单：跳过 / 关闭 / 恢复 / 状态，以及设置编辑 |
 | `eGPU-Config.ps1` | 读取、校验、保存 `eGPU-Guard.config.psd1` |
+| `eGPU-Devices.ps1` | 匹配 PCI 节点并读取显示适配器的实时状态 |
 | `eGPU-Guard.config.psd1` | 设置：时间、星期、显卡匹配、日志上限 |
 
 | 任务 | 触发器 | 身份 |
@@ -628,8 +621,8 @@ cd eGPU-Guard
 | `eGPU-Guard-Boot-Enable` | 开机后 2 分钟、登录后 2 分钟 | `SYSTEM` |
 | `eGPU-Guard-Watch` | 开机后 3 秒、登录后 3 秒；显卡起来后即退出 | `SYSTEM` |
 
-任务名里带的就是触发时间，而安装脚本会删掉不再属于当前计划的 `eGPU-Guard-*` 任务——
-所以改时间不可能把旧任务留在系统里重复执行。
+错过的夜间断开任务不补跑。脚本会核对注册时的星期和时间，只允许在计划时间起 90 秒内执行，
+最晚不超过当天午夜。即使传入 `-Force`，也要确认还有另一张活动显示适配器。手动断开不受时间限制。
 
 兜底的 `Boot-Enable` 故意推到 2 分钟：看门狗从开机后 3 秒起就接管了这件事，兜底不能和它抢。
 它只在看门狗压根没启动时才有意义。
@@ -647,12 +640,11 @@ cd eGPU-Guard
 **"有意断开"不等于"故障"。** 夜间断开任务和看门狗的目标正好相反——一个要停显卡，一个
 的天职就是把它启动起来。不做协调的话，看门狗会在几秒内把断开操作撤销。
 `-StayDown` 会写一个记录"创建时的开机时间"的标记，因此它会在下次开机时自动失效，
-而手动禁用仍然会被自动恢复。
+同一次开机期间重新登录也会保持断开。手动执行 `-Action Resume` 或 `-Action Enable` 可提前恢复。
 
 **"跳过"靠的是日期，不是需要你记得撤销的开关。** `-Action Pause` 只写今天的日期，夜间任务
 只在日期**完全相等**时跳过，日期不符就删掉标记——所以跳过一晚不可能悄悄变成永久不执行。
-手动 `Disable` 永远不受暂停影响：只有夜间任务会传 `-StayDown`，它正是"计划"和"明确指令"的
-分界线。`Off` 是禁用任务而不是删除任务，所以 `On` 能原样恢复。
+手动 `Disable` 不受暂停影响。`Off` 禁用任务，`On` 按原计划恢复。
 
 **重试间隔递进：5、10、20、30、60 秒。** 不是固定睡 10 分钟。以前一次失败就要等 600 秒，
 而显卡早就可用了——这正是"开机后连接很慢"的真正原因。
@@ -724,14 +716,11 @@ Windows 以同样方式暴露的显卡都能用——除了默认值以外，代
 最后一条 `state ->`。
 
 **夜间没有断开。**
-检查任务参数是否以 `-Force -StayDown` 结尾。缺 `-Force` 时，预检查会因为显卡上接着显示器
-而拒绝执行（退出码 5），而从计划任务的角度看这是静默失败。
+核对任务参数中是否包含 `-Force -StayDown -ScheduledTime` 和 `-ScheduledDays`。退出码 5 表示预检拒绝断开。
+请确认 Windows 能同时识别运行中的外接显卡和另一张活动显示适配器。
 
-如果日志写着 `device is not started (status=Disconnected) - nothing to disable`，但显卡明
-明在运行，就看旁边有没有 `nodes=2 … ignored=1`：同一张卡被枚举成了两个节点，而旧版本挑中
-了那个残留节点。残留节点的特征是子系统 ID 全零（`SUBSYS_00000000`）且 `configFlags=0x20`。
-当前版本会对节点排序并忽略它；如果你用的是旧版本，更新即可。残留节点不需要清理，忽略之后就
-没有影响了。
+如果同一型号匹配到多个节点，日志会显示 `nodes=2 using=... status=...`。主脚本和看门狗优先依据实时状态选卡。
+`0x20` 表示 `CONFIGFLAG_REINSTALL`（需要重新安装）。该标记和 `SUBSYS_00000000` 都不能证明设备重复。
 
 **显卡从设备管理器里彻底消失了。**
 说明隧道没起来时被发了 `remove-device`。给扩展坞断电重启（关电源至少 10 秒）。如果这发生在

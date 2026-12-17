@@ -72,6 +72,7 @@ $ErrorActionPreference = 'Continue'
 # Device match and log limits come from eGPU-Guard.config.psd1 (the file the menu edits); an
 # explicit parameter still wins. Read before the prefix below is used to scan the device tree.
 . (Join-Path $PSScriptRoot 'eGPU-Config.ps1')
+. (Join-Path $PSScriptRoot 'eGPU-Devices.ps1')
 $config = Get-GuardConfig
 if (-not $PSBoundParameters.ContainsKey('MaxLogBytes')) { $MaxLogBytes = [int]$config.MaxLogBytes }
 if (-not $PSBoundParameters.ContainsKey('KeepLogLines')) { $KeepLogLines = [int]$config.KeepLogLines }
@@ -167,45 +168,8 @@ $script:LockStream.Flush()
 
 # --------------------------------------------------------------------- helpers ---
 function Get-EGpuNode {
-    # Fast path: one registry read. pnputil is only consulted when the node exists.
-    # A successful lookup is cached: the instance id only changes when the bus
-    # re-enumerates the device, and that is exactly when the cached path stops resolving.
-    #
-    # A USB4 eGPU can enumerate twice at the same PCI location: a premature node while the
-    # tunnel is still training, then the real one. Windows marks the premature node with
-    # CONFIGFLAG_POSSIBLE_DUPLICATE (0x20) in ConfigFlags. Picking the first key meant watching
-    # that duplicate, whose status is permanently Disconnected, so the watcher never saw the
-    # real card (2026-11-26 onwards). Candidates are ranked instead: usable, then disabled,
-    # then duplicates - and a duplicate is never cached, so the real node is picked up as soon
-    # as it appears.
     if ($SimulateAbsent) { return $null }
-    if ($script:CachedNode) {
-        if (Test-Path -LiteralPath ("HKLM:\SYSTEM\CurrentControlSet\Enum\PCI\" + ($script:CachedNode -replace '^PCI\\', ''))) {
-            return $script:CachedNode
-        }
-        $script:CachedNode = $null
-    }
-    $parents = @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\PCI' -ErrorAction SilentlyContinue |
-        Where-Object { $_.PSChildName -like "$DeviceKeyPrefix*" })
-    $best = $null
-    $bestRank = 99
-    foreach ($parent in $parents) {
-        foreach ($inst in @(Get-ChildItem -LiteralPath $parent.PSPath -ErrorAction SilentlyContinue)) {
-            $vals = Get-ItemProperty -LiteralPath $inst.PSPath -ErrorAction SilentlyContinue
-            $flags = if ($vals) { [int]$vals.ConfigFlags } else { 0 }
-            $zero = [bool]($parent.PSChildName -match 'SUBSYS_0{8}')
-            $rank = if ($flags -band 0x20) { if ($zero) { 3 } else { 2 } }
-                    elseif ($flags -band 0x1) { 1 }
-                    else { 0 }
-            if ($rank -lt $bestRank) {
-                $bestRank = $rank
-                $best = "PCI\$($parent.PSChildName)\$($inst.PSChildName)"
-            }
-        }
-    }
-    if (-not $best) { return $null }
-    if ($bestRank -lt 2) { $script:CachedNode = $best }
-    return $best
+    Get-GuardNodes -Prefix $DeviceKeyPrefix -Description $config.MatchDescription | Select-Object -First 1
 }
 
 function Get-LocalizedPnpMap {
@@ -216,14 +180,6 @@ function Get-LocalizedPnpMap {
     if ($script:LocalizedPnpMap) { return $script:LocalizedPnpMap }
     $c = { param([int[]]$Points) -join ($Points | ForEach-Object { [char]$_ }) }
     $script:LocalizedPnpMap = @{
-        Values  = @{
-            (& $c @(0x5DF2, 0x542F, 0x52A8))         = 'Started'
-            (& $c @(0x5DF2, 0x7981, 0x7528))         = 'Disabled'
-            (& $c @(0x5DF2, 0x505C, 0x6B62))         = 'Stopped'
-            (& $c @(0x65AD, 0x5F00, 0x8FDE, 0x63A5)) = 'Disconnected'
-            (& $c @(0x95EE, 0x9898))                 = 'Problem'
-            (& $c @(0x672A, 0x77E5))                 = 'Unknown'
-        }
         Failure = @(
             (& $c @(0x5931, 0x8D25))
             (& $c @(0x62D2, 0x7EDD, 0x8BBF, 0x95EE))
@@ -238,30 +194,6 @@ function Get-LocalizedPnpMap {
         )
     }
     $script:LocalizedPnpMap
-}
-
-function Get-EGpuState {
-    param([Parameter(Mandatory)][string]$InstanceId)
-    $text = (@(& $PnpUtil /enum-devices /instanceid $InstanceId 2>&1) | ForEach-Object { "$_" }) -join [Environment]::NewLine
-    $state = [pscustomobject]@{
-        Present     = [bool]($text -match 'Instance ID:')
-        Status      = 'Unknown'
-        ProblemCode = $null
-    }
-    # Status is derived without trusting label text: pnputil keeps the status VALUES in
-    # English even when it localises its labels, and a Problem Code line is structural.
-    # Localised values are mapped from code points as a fallback.
-    $map = Get-LocalizedPnpMap
-    foreach ($key in $map.Values.Keys) {
-        if ($text.Contains($key)) { $text = $text.Replace($key, $map.Values[$key]) }
-    }
-    foreach ($line in ($text -split "`r?`n")) {
-        foreach ($v in 'Started', 'Disabled', 'Stopped', 'Disconnected', 'Problem', 'Unknown') {
-            if ($line -match ('(?:^|\s)' + [regex]::Escape($v) + '(?:\s|$)')) { $state.Status = $v; break }
-        }
-        if ($line -match '\b(\d+)\s*\(0x[0-9A-Fa-f]+\)') { $state.ProblemCode = [int]$Matches[1] }
-    }
-    $state
 }
 
 function Get-RecoveryPlan {
@@ -360,10 +292,11 @@ function Invoke-Recovery {
                 # WARN "Enable failed" immediately followed by "state -> Started", i.e. a
                 # scary-looking warning for a no-op. A state read is one pnputil call (~34 ms)
                 # and only happens on this path, so the cost is irrelevant.
-                $fresh = Get-EGpuState -InstanceId $InstanceId
-                if ($fresh.Status -eq 'Started') {
-                    Write-Log 'already started while waiting for the lock - nothing to do'
-                    return [pscustomobject]@{ Ok = $true; Text = 'already started' }
+                $fresh = Get-EGpuNode
+                if ((Test-StayDown) -or -not $fresh -or $fresh.InstanceId -ne $InstanceId -or
+                    $fresh.Status -notin 'Disabled','Stopped') {
+                    Write-Log 'recovery no longer applicable after acquiring lock - skipping'
+                    return [pscustomobject]@{ Ok = $true; Skipped = $true }
                 }
                 Write-Log "action: enable [$InstanceId]"
                 return Invoke-Pnp @('/enable-device', $InstanceId)
@@ -416,7 +349,7 @@ $attempts = 0
 $failStreak = 0
 $transientSince = $null
 $idleUntil = [datetime]::MinValue
-$script:CachedNode = $null
+$lastInstanceId = $null
 $stayDownLogged = $false
 $script:stuckLogged = $false
 
@@ -456,9 +389,9 @@ try {
             continue
         }
 
-        $id = Get-EGpuNode
+        $state = Get-EGpuNode
 
-        if (-not $id) {
+        if (-not $state) {
             if ($lastState -ne 'absent') {
                 $lastState = 'absent'; $lastActionKey = $null; $attempts = 0
                 $failStreak = 0; $transientSince = $null; $script:stuckLogged = $false
@@ -484,10 +417,11 @@ try {
             continue
         }
 
-        $state = Get-EGpuState -InstanceId $id
+        $id = $state.InstanceId
         $plan = Get-RecoveryPlan -State $state
 
-        if ($state.Status -ne $lastState) {
+        if ($state.Status -ne $lastState -or $id -ne $lastInstanceId) {
+            $lastInstanceId = $id
             $suffix = if ($state.ProblemCode) { " (problem $($state.ProblemCode))" } else { '' }
             Write-Log "state -> $($state.Status)$suffix [$id]"
             $lastState = $state.Status
@@ -547,7 +481,9 @@ try {
         if ($actionKey -ne $lastActionKey) {
             $lastActionKey = $actionKey
             $result = Invoke-Recovery -PlanAction $plan.Action -InstanceId $id
-            if ($result -and $result.Ok) {
+            if ($result -and $result.Skipped) {
+                $lastActionKey = $null
+            } elseif ($result -and $result.Ok) {
                 Write-Log "$($plan.Action) issued ($($plan.Reason))"
                 $attempts = 0
                 $failStreak = 0

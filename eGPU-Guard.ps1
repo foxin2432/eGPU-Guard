@@ -43,10 +43,10 @@ param(
     [switch]$Force,
     [switch]$Toast,
 
-    # Only the scheduled nightly task passes this. It opens the "stay down" window so the
-    # watcher does not immediately undo the disconnect. A manual `-Action Disable` does NOT
-    # stay down: the GPU should come back by itself if it is plugged in again.
     [switch]$StayDown,
+    [switch]$Automatic,
+    [string]$ScheduledTime,
+    [string]$ScheduledDays,
 
     # Log housekeeping. Checked once per process at startup, so the cost is one stat per run
     # rather than one per log line. 0 disables trimming; the file is otherwise bounded to the
@@ -62,6 +62,7 @@ $ErrorActionPreference = 'Continue'
 # because a one-off override must not rewrite shared configuration. Read before anything else
 # uses these values.
 . (Join-Path $PSScriptRoot 'eGPU-Config.ps1')
+. (Join-Path $PSScriptRoot 'eGPU-Devices.ps1')
 $config = Get-GuardConfig
 if (-not $PSBoundParameters.ContainsKey('MatchDescription')) { $MatchDescription = $config.MatchDescription }
 if (-not $PSBoundParameters.ContainsKey('MatchVendorId')) { $MatchVendorId = $config.MatchVendorId }
@@ -71,6 +72,8 @@ if (-not $PSBoundParameters.ContainsKey('KeepLogLines')) { $KeepLogLines = [int]
 
 # Child keys under ...\Enum\PCI are named "VEN_10DE&DEV_xxxx&..." (no leading "PCI\")
 $script:DeviceIdPrefix = "VEN_$MatchVendorId&$MatchDeviceId&"
+# Legacy Boot-Enable / Disable registrations ran as SYSTEM without explicit schedule arguments.
+$script:IsSystemTask = [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem
 
 # ----------------------------------------------------------------- helpers ---
 
@@ -191,15 +194,15 @@ function New-Pause {
     $dir = Split-Path -Parent $path
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
     $today = (Get-Date).ToString('yyyy-MM-dd')
-    Set-Content -LiteralPath $path -Value $today -Encoding ascii -Force
+    Set-Content -LiteralPath $path -Value $today -Encoding ascii -Force -ErrorAction Stop
     Write-Log "tonight's disconnect is paused (marker for $today - it expires by itself at midnight)"
 }
 
 function Clear-Pause {
     $path = Get-PausePath
-    if (Test-Path -LiteralPath $path) {
-        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-        Write-Log 'pause cancelled - tonight runs as scheduled again'
+    if (Test-Path -LiteralPath $path -ErrorAction Stop) {
+        Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+        Write-Log 'pause cancelled'
     } else {
         Write-Log 'not paused - nothing to cancel'
     }
@@ -229,66 +232,8 @@ function Initialize-Console {
     try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 }
 
-function Get-NodeRank {
-    # Sort key for competing nodes of the same device. Kept separate so the rule can be tested
-    # with synthetic inputs (eGPU-Watch.ps1 carries the same rule inline: it must stay a
-    # standalone script, see DESIGN 4).
-    #
-    #   0  usable node (normal state, not disabled)
-    #   1  deliberately disabled node - Enable must still find it
-    #   2  node Windows marked CONFIGFLAG_POSSIBLE_DUPLICATE (0x20)
-    #   3  as 2, and it also has the zero subsystem id of a premature enumeration
-    param([int]$ConfigFlags, [string]$TypeKey)
-    if ($ConfigFlags -band 0x20) {
-        if ($TypeKey -match 'SUBSYS_0{8}') { return 3 }
-        return 2
-    }
-    if ($ConfigFlags -band 0x1) { return 1 }
-    return 0
-}
-
 function Get-EGpuInstanceId {
-    # NOTE on registry quirks that cost real debugging time:
-    #   * the child of ...\Enum\PCI is a device *type* key, the instance key is one level deeper
-    #   * Splitting/Join-Path on registry paths is unsafe: '&' must go through -LiteralPath
-    #
-    # A USB4 eGPU can enumerate TWICE at the same PCI location: once while the tunnel is still
-    # training (subsystem id 00000000, no usable driver) and then properly. Windows flags the
-    # premature node itself with CONFIGFLAG_POSSIBLE_DUPLICATE (0x20) in ConfigFlags, so this is
-    # the OS telling us which node not to use - not a guess of ours.
-    #
-    # Returning whichever instance key happened to sort first meant matching that duplicate,
-    # whose status stays Disconnected forever. Every action then answered "nothing to disable" /
-    # "nothing to enable" while the real GPU was running. The duplicate appeared on 2026-11-26
-    # and never went away, and the 2026-11-29 nightly disconnect silently did nothing because of
-    # it (SUBSYS_00000000 = duplicate, SUBSYS_89741043 = the real card).
-    #
-    # Ordering: a usable node first, then a deliberately disabled one, then duplicates. The sort
-    # matters because every caller takes the first element.
-    $found = @()
-    $parents = Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\PCI' -ErrorAction SilentlyContinue |
-        Where-Object { $_.PSChildName -like "$script:DeviceIdPrefix*" }
-    foreach ($parent in $parents) {
-        foreach ($inst in (Get-ChildItem -LiteralPath $parent.PSPath -ErrorAction SilentlyContinue)) {
-            $vals = Get-ItemProperty -LiteralPath $inst.PSPath -ErrorAction SilentlyContinue
-            if (-not $vals) { continue }
-            $desc = ($vals.DeviceDesc -replace '^@[^;]*;', '')
-            if ($desc -notlike "*$MatchDescription*") { continue }
-            $flags = [int]$vals.ConfigFlags
-            $zero = [bool]($parent.PSChildName -match 'SUBSYS_0{8}')
-            $found += [pscustomobject]@{
-                InstanceId  = "PCI\$($parent.PSChildName)\$($inst.PSChildName)"
-                RegPath     = $inst.Name
-                Desc        = $desc
-                ConfigFlags = $flags
-                Duplicate   = [bool]($flags -band 0x20)
-                ZeroSubsys  = $zero
-                HasParams   = Test-Path -LiteralPath "$($inst.Name)\Device Parameters"
-                Rank        = Get-NodeRank -ConfigFlags $flags -TypeKey $parent.PSChildName
-            }
-        }
-    }
-    return @($found | Sort-Object -Property Rank)
+    Get-GuardNodes -Prefix $script:DeviceIdPrefix -Description $MatchDescription
 }
 
 function Invoke-Pnputil {
@@ -303,47 +248,21 @@ function Invoke-Pnputil {
     [pscustomobject]@{ ExitCode = $code; Output = (($lines | ForEach-Object { "$_" }) -join [Environment]::NewLine) }
 }
 
-function Normalize-PnpStatusText {
-    # Rewrite localised status values into their English tokens so the rest of the code can
-    # match one spelling. Labels are handled separately (see Get-DeviceState).
-    param([string]$Text)
-    if (-not $Text) { return $Text }
-    $map = Get-LocalizedPnpMap
-    foreach ($key in $map.Values.Keys) {
-        if ($Text.Contains($key)) { $Text = $Text.Replace($key, $map.Values[$key]) }
-    }
-    $Text
-}
-
 function Get-DeviceState {
-    # Status is derived without trusting any label text: a "Problem Code: NN (0xNN) [SYMBOL]"
-    # line is structural and language independent, and the status VALUES pnputil prints stay
-    # in English even when its labels are localised. Localised values are mapped from code
-    # points as a fallback for the cases where they are not.
-    param([string]$InstanceId)
-    $state = [pscustomobject]@{
+    param([string]$InstanceId, $Node)
+    # Pass the node to use the snapshot that selected it. Verification after a
+    # device change deliberately takes a new snapshot of the same instance.
+    if (-not $Node) {
+        $Node = Get-EGpuInstanceId | Where-Object { $_.InstanceId -eq $InstanceId } | Select-Object -First 1
+    }
+    [pscustomobject]@{
         InstanceId  = $InstanceId
-        Present     = $false
-        Status      = 'unknown'
-        ProblemCode = $null
-        ConfigFlags = $null
-        Disabled    = $false
+        Present     = [bool]($Node -and $Node.Status -notin 'Unknown','Disconnected')
+        Status      = if ($Node) { $Node.Status } else { 'Unknown' }
+        ProblemCode = $Node.ProblemCode
+        ConfigFlags = $Node.ConfigFlags
+        Disabled    = [bool]($Node.Status -eq 'Disabled' -or ($Node.Status -ne 'Started' -and ($Node.ConfigFlags -band 1)))
     }
-    $r = Invoke-Pnputil @('/enum-devices', '/instanceid', $InstanceId)
-    $normalized = Normalize-PnpStatusText -Text $r.Output
-    foreach ($line in ($normalized -split "`r?`n")) {
-        if ($line -match 'Instance ID:') { $state.Present = $true }
-        foreach ($v in 'Started', 'Disabled', 'Stopped', 'Disconnected', 'Problem', 'Unknown') {
-            if ($line -match ('(?:^|\s)' + [regex]::Escape($v) + '(?:\s|$)')) { $state.Status = $v; break }
-        }
-        if ($line -match '\b(\d+)\s*\(0x[0-9A-Fa-f]+\)') { $state.ProblemCode = [int]$Matches[1] }
-    }
-    $reg = Get-EGpuInstanceId | Where-Object { $_.InstanceId -eq $InstanceId } | Select-Object -First 1
-    if ($reg) {
-        $state.ConfigFlags = $reg.ConfigFlags
-        $state.Disabled = (($reg.ConfigFlags -band 0x1) -eq 0x1)
-    }
-    $state
 }
 
 function Get-AttachedMonitorOnEGpu {
@@ -434,27 +353,9 @@ function Get-LocalizedPnpMap {
     # run can return Chinese where an interactive one returns English. Non-ASCII literals are
     # deliberately avoided in this file (a previous edit corrupted them and broke parsing),
     # so the localised spellings are built from code points instead of being typed out.
-    #
-    #   U+72B6 U+6001 = status label        U+95EE U+9898 U+4EE3 U+7801 = problem-code label
-    #   U+5DF2 U+542F U+52A8 = Started      U+5DF2 U+7981 U+7528 = Disabled
-    #   U+5DF2 U+505C U+6B62 = Stopped      U+65AD U+5F00 U+8FDE U+63A5 = Disconnected
-    #   U+95EE U+9898 = Problem             U+672A U+77E5 = Unknown
-    #   U+5931 U+8D25 = "failed"            U+62D2 U+7EDD U+8BBF U+95EE = "access denied"
     if ($script:LocalizedPnpMap) { return $script:LocalizedPnpMap }
     $c = { param([int[]]$Points) -join ($Points | ForEach-Object { [char]$_ }) }
     $script:LocalizedPnpMap = @{
-        Values  = @{
-            (& $c @(0x5DF2, 0x542F, 0x52A8))             = 'Started'
-            (& $c @(0x5DF2, 0x7981, 0x7528))             = 'Disabled'
-            (& $c @(0x5DF2, 0x505C, 0x6B62))             = 'Stopped'
-            (& $c @(0x65AD, 0x5F00, 0x8FDE, 0x63A5))     = 'Disconnected'
-            (& $c @(0x95EE, 0x9898))                     = 'Problem'
-            (& $c @(0x672A, 0x77E5))                     = 'Unknown'
-        }
-        Labels  = @{
-            (& $c @(0x72B6, 0x6001))                     = 'Status'
-            (& $c @(0x95EE, 0x9898, 0x4EE3, 0x7801))     = 'Problem Code'
-        }
         Failure = @(
             (& $c @(0x5931, 0x8D25))
             (& $c @(0x62D2, 0x7EDD, 0x8BBF, 0x95EE))
@@ -475,33 +376,18 @@ function Test-PnpOutputFailure {
 }
 
 function Get-DisplayAdapters {
-    # pnputil is used instead of Get-PnpDevice so this also works in contexts where
-    # the WMI provider is restricted for the caller.
-    $r = Invoke-Pnputil @('/enum-devices', '/connected', '/class', 'Display')
-    $list = @()
-    foreach ($block in ($r.Output -split "(?:\r?\n){2,}")) {
-        if ($block -notmatch 'Instance ID:') { continue }
-        $name = ''; $status = ''; $id = ''
-        foreach ($line in ($block -split "`r?`n")) {
-            if ($line -match '^\s*Instance ID:\s*(.+?)\s*$')         { $id = $Matches[1] }
-            if ($line -match '^\s*Device Description:\s*(.+?)\s*$')  { $name = $Matches[1] }
-            if ($line -match '^\s*Status:\s*(.+?)\s*$')              { $status = $Matches[1] }
-        }
-        $list += [pscustomobject]@{ Name = $name; Status = $status; InstanceId = $id }
-    }
-    $list
+    Get-GuardDisplaySnapshot -Connected
 }
 
 function Test-Preflight {
-    param([switch]$Force)
-    # Returns $true when it is safe to stop the eGPU, or when -Force overrides.
-    $adapters = @(Get-DisplayAdapters)
-    if ($adapters.Count -gt 0) {
-        $active = @($adapters | Where-Object { $_.Status -eq 'Started' })
-        if ($active.Count -le 1) {
-            Write-Log 'only one active display adapter: refusing to disable it (the system would lose all display output)' 'ERROR'
-            return $false
-        }
+    param([Parameter(Mandatory)][string]$InstanceId, [switch]$Force)
+    # Verify both the target and a distinct active adapter. Empty, partial or
+    # unreadable enumeration cannot establish that another display will remain.
+    $active = @(Get-DisplayAdapters | Where-Object { $_.Status -eq 'Started' -and $_.InstanceId } |
+        Select-Object -ExpandProperty InstanceId -Unique)
+    if ($active -notcontains $InstanceId -or -not ($active | Where-Object { $_ -ne $InstanceId })) {
+        Write-Log 'cannot confirm the target and another active display adapter - refusing to disable' 'ERROR'
+        return $false
     }
 
     $mon = Get-AttachedMonitorOnEGpu
@@ -579,13 +465,8 @@ function Get-DisableDecision {
     # Codes: 0 = would disable, 2 = no node at all, 3 = nothing to do (disabled, or not started).
     $nodes = @(Get-EGpuInstanceId)
     $gpu = $nodes | Select-Object -First 1
-
-    # Say it out loud when more than one node matched. Without this line the 2026-11-26..11-30
-    # failures were invisible: every action looked correct, it was simply looking at the wrong
-    # node, and only the subsystem id in a Status dump gave it away.
     if ($nodes.Count -gt 1) {
-        $dups = @($nodes | Where-Object { $_.Duplicate }).Count
-        Write-Log ("nodes={0} using={1} ignored={2} (marked CONFIGFLAG_POSSIBLE_DUPLICATE)" -f $nodes.Count, ($gpu.InstanceId -replace '^PCI\\', ''), $dups)
+        Write-Log ("nodes={0} using={1} status={2}" -f $nodes.Count, $gpu.InstanceId, $gpu.Status)
     }
 
     # No device is the normal situation when the dock is switched off, not a fault. Logging it
@@ -595,7 +476,7 @@ function Get-DisableDecision {
         return @{ Code = 2; Message = "no eGPU attached (no $MatchDescription in the device tree) - nothing to disable" }
     }
 
-    $state = Get-DeviceState $gpu.InstanceId
+    $state = Get-DeviceState $gpu.InstanceId -Node $gpu
     if ($state.Disabled -or $state.Status -eq 'Disabled') {
         return @{ Code = 3; Gpu = $gpu; State = $state
             Message = "already disabled (ConfigFlags=0x$('{0:X}' -f $gpu.ConfigFlags)) - nothing to do" }
@@ -626,7 +507,7 @@ function Invoke-Check {
     $code = $d.Code
     $what = $d.Message
     if ($code -eq 0) {
-        if (Test-Preflight -Force) {
+        if (Test-Preflight -InstanceId $d.Gpu.InstanceId -Force) {
             $what = 'the nightly disconnect would stop the eGPU now'
         } else {
             # Only the non-waivable guard can land here, and it means the disconnect would do
@@ -639,26 +520,39 @@ function Invoke-Check {
     return $code
 }
 
+function Test-ScheduledWindow {
+    param([datetime]$Now, [string]$Time, [string[]]$Days)
+    if ($Days -notcontains $Now.DayOfWeek.ToString() -or $Time -notmatch '^([01][0-9]|2[0-3]):([0-5][0-9])$') { return $false }
+    $due = $Now.Date.AddHours([int]$Matches[1]).AddMinutes([int]$Matches[2])
+    return ($Now -ge $due -and $Now -lt $due.AddSeconds(90))
+}
+
+function Test-ScheduledRun {
+    # New tasks carry their installed schedule, even when the settings file
+    # has unapplied edits. Older SYSTEM tasks fall back to the config.
+    $time = if ($ScheduledTime) { $ScheduledTime } else { $config.DisableTime }
+    $days = if ($ScheduledDays) { $ScheduledDays -split ',' } else { $config.Days }
+    if (-not (Test-ScheduledWindow -Now (Get-Date) -Time $time -Days $days)) {
+        Write-Log "outside the scheduled window ($time, 90 seconds on the same day) - skipping"
+        return $false
+    }
+    if (Test-Pause) { Write-Log 'paused for today - skipping the scheduled disconnect'; return $false }
+    return $true
+}
+
 function Invoke-Disable {
-    # -StayDown is passed by the nightly task and by nothing else, so it is the precise marker
-    # for "this is the scheduled run". That is what lets -Action Pause skip the SCHEDULE without
-    # blocking a manual -Action Disable, which is an explicit request and must always be honoured.
-    if ($StayDown -and (Test-Pause)) {
-        Write-Log 'paused for today (-Action Pause) - skipping the scheduled disconnect'
-        return 0
-    }
-
-    $decision = Get-DisableDecision
-    if ($decision.Code -ne 0) {
-        Write-Log $decision.Message
-        return $decision.Code
-    }
-    $gpu = $decision.Gpu
-
-    if (-not (Test-Preflight -Force:$Force)) { return 5 }
+    $scheduled = $ScheduledTime -or $ScheduledDays -or ($StayDown -and $script:IsSystemTask)
+    if ($scheduled -and -not (Test-ScheduledRun)) { return 0 }
     if (-not (Enter-ActionLock)) { Write-Log 'another recovery action is running - aborting' 'ERROR'; return 4 }
-
     try {
+        $decision = Get-DisableDecision
+        if ($decision.Code -ne 0) {
+            Write-Log $decision.Message
+            return $decision.Code
+        }
+        $gpu = $decision.Gpu
+        if (-not (Test-Preflight -InstanceId $gpu.InstanceId -Force:$Force)) { return 5 }
+        if ($scheduled -and -not (Test-ScheduledRun)) { return 0 }
         Write-Log "disabling $($gpu.Desc) [$($gpu.InstanceId)]"
         $r = Invoke-Pnputil @('/disable-device', $gpu.InstanceId)
         $failedText = Test-PnpOutputFailure $r.Output
@@ -666,7 +560,7 @@ function Invoke-Disable {
 
         $ok = $false
         $s = $null
-        # authoritative check: the disabled bit in the device's registry key
+        # Verify the selected instance, allowing for a delayed PnP transition.
         $attempts = if ($failedText) { 4 } else { 16 }
         for ($i = 0; $i -lt $attempts; $i++) {
             Start-Sleep -Milliseconds 500
@@ -676,7 +570,7 @@ function Invoke-Disable {
 
         if ($ok) {
             Write-Log 'eGPU stopped (display output is now on the iGPU)'
-            # Only the nightly task stays down. Without this the watcher sees "disabled" and
+            # The nightly task requests stay-down. Without this the watcher sees "disabled" and
             # turns the GPU straight back on - observed on 2026-10-13 23:55, undone in under
             # 3 seconds, so the screen only flickered.
             # A manual disable deliberately does NOT stay down, so unplugging and replugging
@@ -698,19 +592,20 @@ function Invoke-Disable {
 }
 
 function Invoke-Enable {
-    # Deliberately does NOT wait for the device to reach "Started": the watcher re-reads the
-    # state on its next tick, and the previous 30-second blocking wait was pure waste (it
-    # showed up in the logs as a pointless 13:52:44 -> 13:53:17 stall).
-    #
-    # Enable is an explicit request to bring the GPU up, so it also closes the stay-down
-    # window. That is what makes the intent unambiguous: Disable says "keep it down",
-    # Enable says "bring it up", and the watcher simply obeys whichever was said last
-    # within the current boot session.
-    Clear-StayDown
+    if (-not (Enter-ActionLock)) { Write-Log 'another recovery action is running - aborting' 'ERROR'; return 4 }
+    try {
+        if (($Automatic -or $script:IsSystemTask) -and $Action -ne 'Resume') {
+            if (Test-StayDown) { Write-Log 'deliberate stop during this boot - skipping automatic enable'; return 0 }
+        } else { Clear-StayDown }
+        return Invoke-EnableLocked
+    } finally { Exit-ActionLock }
+}
+
+function Invoke-EnableLocked {
     $gpu = Get-EGpuInstanceId | Select-Object -First 1
     if (-not $gpu) { Write-Log "no eGPU attached (no $MatchDescription in the device tree) - nothing to enable"; return 2 }
 
-    $state = Get-DeviceState $gpu.InstanceId
+    $state = Get-DeviceState $gpu.InstanceId -Node $gpu
     if ($state.Status -eq 'Started') { Write-Log 'already started - nothing to do'; return 3 }
     if ($state.Status -eq 'Problem' -and $state.ProblemCode -eq 43) {
         Write-Log 'device reports Problem 43 (CM_PROB_FAILED_POST_START): it is on the bus but failed its own start - no rescan can fix that, power-cycle the dock' 'ERROR'
@@ -720,39 +615,34 @@ function Invoke-Enable {
         Write-Log 'device reports Disconnected - the USB4 tunnel is down; power the dock and plug the cable' 'WARN'
         return 2
     }
-    if (-not $state.Present -and -not $gpu.HasParams) {
-        Write-Log 'device is not present and has no live driver node: nothing to enable (power the dock first)' 'ERROR'
+    if (-not $state.Present) {
+        Write-Log 'device status cannot be confirmed: nothing to enable (power the dock first)' 'ERROR'
         return 2
     }
-    if (-not (Enter-ActionLock)) { Write-Log 'another recovery action is running - aborting' 'ERROR'; return 4 }
 
-    try {
-        Write-Log "enabling (status=$($state.Status), configFlags=0x$('{0:X}' -f $gpu.ConfigFlags))"
-        if ($state.Disabled -or $state.Status -eq 'Disabled') {
-            $r = Invoke-Pnputil @('/enable-device', $gpu.InstanceId)
-            $bad = Test-PnpOutputFailure $r.Output
-            Write-Log "pnputil /enable-device exit=$($r.ExitCode) :: $($r.Output -replace "`r?`n", ' | ')" $(if ($bad) { 'ERROR' } else { 'INFO' })
-            if ($bad) { return 4 }
-        } else {
-            # Not flag-disabled: the node exists but never started, so ask the bus to
-            # re-enumerate rather than forcing an enable on a node the kernel may not own.
-            Write-Log 'device is not flagged disabled: re-scanning the bus instead'
-            $r = Invoke-Pnputil @('/scan-devices')
-            if (Test-PnpOutputFailure $r.Output) { Write-Log $r.Output 'ERROR'; return 4 }
-        }
-        # One cheap confirmation; the watcher is responsible for anything beyond this.
-        Start-Sleep -Milliseconds 800
-        $after = Get-DeviceState $gpu.InstanceId
-        if ($after.Status -eq 'Started') {
-            Write-Log 'eGPU started'
-            if ($Toast) { Show-Toast 'eGPU' '4070S is up.' }
-            return 0
-        }
-        Write-Log "enable issued but status is still '$($after.Status)' - the watcher will re-check" 'WARN'
-        return 4
-    } finally {
-        Exit-ActionLock
+    Write-Log "enabling (status=$($state.Status), configFlags=0x$('{0:X}' -f $gpu.ConfigFlags))"
+    if ($state.Disabled -or $state.Status -eq 'Disabled') {
+        $r = Invoke-Pnputil @('/enable-device', $gpu.InstanceId)
+        $bad = Test-PnpOutputFailure $r.Output
+        Write-Log "pnputil /enable-device exit=$($r.ExitCode) :: $($r.Output -replace "`r?`n", ' | ')" $(if ($bad) { 'ERROR' } else { 'INFO' })
+        if ($bad) { return 4 }
+    } else {
+        # Not flag-disabled: the node exists but never started, so ask the bus to
+        # re-enumerate rather than forcing an enable on a node the kernel may not own.
+        Write-Log 'device is not flagged disabled: re-scanning the bus instead'
+        $r = Invoke-Pnputil @('/scan-devices')
+        if (Test-PnpOutputFailure $r.Output) { Write-Log $r.Output 'ERROR'; return 4 }
     }
+    # One cheap confirmation; the watcher is responsible for anything beyond this.
+    Start-Sleep -Milliseconds 800
+    $after = Get-DeviceState $gpu.InstanceId
+    if ($after.Status -eq 'Started') {
+        Write-Log 'eGPU started'
+        if ($Toast) { Show-Toast 'eGPU' '4070S is up.' }
+        return 0
+    }
+    Write-Log "enable issued but status is still '$($after.Status)' - the watcher will re-check" 'WARN'
+    return 4
 }
 
 function Invoke-Restart {
@@ -789,10 +679,6 @@ function Invoke-Restart {
 
 function Invoke-Resume {
     # "The disconnect was intentional, but now I want it back" - without rebooting.
-    # Clearing the marker first makes the watcher's next tick a no-op on purpose, and the
-    # Enable that follows brings the device up immediately.
-    Write-Log 'resume requested: closing the stay-down window and starting the eGPU'
-    Clear-StayDown
     Invoke-Enable
 }
 
@@ -854,22 +740,24 @@ function Invoke-Pause {
         Write-Log 'already paused for today - nothing to do'
         return 3
     }
-    New-Pause
+    try { New-Pause } catch { Write-Log "cannot save pause: $_" 'ERROR'; return 4 }
     0
 }
 
 function Invoke-Unpause {
-    Clear-Pause
+    try { Clear-Pause } catch { Write-Log "cannot clear pause: $_" 'ERROR'; return 4 }
     0
 }
 
 function Invoke-Status {
     # Pause state is reported first: it needs no admin and it changes what tonight will do, so
     # it must be visible even when no device is attached (which returns early below).
-    Write-Log "pausedTonight=$(Test-Pause)"
+    $paused = Test-Pause
+    Write-Log "pausedTonight=$paused"
 
     $gpu = Get-EGpuInstanceId | Select-Object -First 1
     if (-not $gpu) {
+        Write-Log 'deviceStatus=Absent'
         Write-Log "no $MatchDescription found in the device tree" 'WARN'
         if (Test-Admin) {
             foreach ($t in @(Get-GuardTasks)) { Write-Log ("task {0}: {1}" -f $t.TaskName, $t.State) }
@@ -878,18 +766,23 @@ function Invoke-Status {
         }
         return 2
     }
-    $state = Get-DeviceState $gpu.InstanceId
+    $state = Get-DeviceState $gpu.InstanceId -Node $gpu
     $mon = Get-AttachedMonitorOnEGpu
+    Write-Log "deviceStatus=$($state.Status)"
     Write-Log "instance=$($gpu.InstanceId)"
     Write-Log "desc=$($gpu.Desc) present=$($state.Present) status=$($state.Status) problemCode=$($state.ProblemCode) configFlags=0x$('{0:X}' -f $gpu.ConfigFlags) hasDriverNode=$($gpu.HasParams)"
     Write-Log "externalMonitorDetected=$($mon.Attached) (source=$($mon.Source))"
 
-    # Say plainly whether tonight would do anything. "present=True status=Disconnected" is easy
+    # Separate the current device verdict from the installed schedule. "present=True status=Disconnected" is easy
     # to misread as "the GPU is here" - it is only a leftover node, and the reminder asked that
     # same misleading question once (see DESIGN 17).
     $d = Get-DisableDecision
-    if ($d.Code -eq 0) { Write-Log 'tonight: the disconnect would stop this eGPU' }
-    else { Write-Log ("tonight: {0}" -f $d.Message) }
+    if ($paused) { Write-Log 'tonight: paused' }
+    elseif ($d.Code -eq 0) {
+        if (Test-Preflight -InstanceId $d.Gpu.InstanceId -Force) { Write-Log 'device ready for a scheduled disconnect' }
+        else { Write-Log 'device check: disconnect would be refused' }
+    }
+    else { Write-Log ("device check: {0}" -f $d.Message) }
 
     Write-Log "logfile=$LogFile"
     foreach ($a in @(Get-DisplayAdapters)) { Write-Log ("adapter: {0} [{1}] {2}" -f $a.Name, $a.Status, $a.InstanceId) }
